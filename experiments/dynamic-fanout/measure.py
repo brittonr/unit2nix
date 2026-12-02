@@ -13,9 +13,11 @@ def main():
     p.add_argument('snapshot', type=Path)
     p.add_argument('sources', type=Path)
     p.add_argument('evidence', type=Path)
-    p.add_argument('--route', choices=('ifd', 'dynamic'), required=True)
+    p.add_argument('--route', choices=('ifd', 'dynamic', 'shared'), required=True)
     p.add_argument('--count', type=int, choices=(1, 2, 4), default=4)
     p.add_argument('--store', default='daemon')
+    p.add_argument('--seed-paths', type=Path,
+                   help='require this full valid-path inventory before timing a private store')
     p.add_argument('--mode', choices=('build', 'eval', 'cache-only'), default='build')
     p.add_argument('--cache', type=Path)
     p.add_argument('--jobs', type=int, default=8)
@@ -26,10 +28,12 @@ def main():
         p.error('--cache is only used in cache-only mode')
     if args.jobs < 1:
         p.error('--jobs must be positive')
+    if args.seed_paths is not None and not args.store.startswith('local?root='):
+        p.error('--seed-paths requires a private local store')
     args.evidence.mkdir(parents=True, exist_ok=False)
     command = ['nix', 'eval' if args.mode == 'eval' else 'build',
                '--store', args.store, '--impure', '--option', 'builders', '',
-               '--option', 'allow-import-from-derivation', 'false' if args.route == 'dynamic' else 'true',
+               '--option', 'allow-import-from-derivation', 'true' if args.route == 'ifd' else 'false',
                '--arg', 'count', str(args.count), '--argstr', 'sourceManifest', str(args.sources.resolve()),
                '-f', str(args.snapshot / 'experiments/dynamic-fanout/default.nix'), '--log-format', 'internal-json']
     if args.store != 'daemon':
@@ -42,6 +46,13 @@ def main():
     command += ['--raw', args.route + '.drvPath'] if args.mode == 'eval' else ['--no-link', '--print-out-paths', args.route]
     (args.evidence / 'command.json').write_text(json.dumps(command) + '\n')
     (args.evidence / 'sources.json').write_bytes(args.sources.read_bytes())
+    if args.seed_paths is not None:
+        expected = sorted(args.seed_paths.read_text().splitlines())
+        actual = sorted(subprocess.check_output(
+            ['nix', 'path-info', '--store', args.store, '--all'], text=True).splitlines())
+        (args.evidence / 'initial-store.paths').write_text(''.join(path + '\n' for path in actual))
+        if actual != expected:
+            p.error(f'seed inventory differs from {args.seed_paths}; see initial-store.paths')
     first_crate = None
     events = []
     with (args.evidence / 'output').open('wb') as output, (args.evidence / 'events.jsonl').open('w') as log:

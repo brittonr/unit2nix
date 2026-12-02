@@ -1,7 +1,14 @@
-{ checkout, nixpkgs, src, name, member, bin, planPath }:
+{ checkout
+, nixpkgs
+, src
+, name
+, member
+, bin
+, planPath
+, pkgs ? import (builtins.storePath nixpkgs) { system = "x86_64-linux"; }
+}:
 let
   repo = builtins.storePath checkout;
-  pkgs = import (builtins.storePath nixpkgs) { system = "x86_64-linux"; };
   workspace = import (repo + "/lib/build-from-unit-graph.nix") {
     inherit pkgs;
     src = if name == "sample" then repo + "/sample_workspace" else builtins.storePath src;

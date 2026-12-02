@@ -7,6 +7,25 @@ let
   inherit (pkgs) lib;
   unit2nix = snapshot.packages.${system}.unit2nix;
   replay = import ./replay.nix;
+  replayContext = { checkout = snapshot.outPath; nixpkgs = "${pkgs.path}"; };
+  replayFlags = args: lib.concatStringsSep " " (lib.mapAttrsToList
+    (key: value: "--argstr ${key} ${lib.escapeShellArg value}") args);
+  planLimits = plan: ''
+    test "$(wc -c < ${plan})" -le 2097152
+    jq -e '(.crates | length) <= 256' ${plan} >/dev/null
+  '';
+  mkProducer = name: command: pkgs.runCommand "${name}.drv" {
+    __contentAddressed = true;
+    outputHashMode = "text";
+    outputHashAlgo = "sha256";
+    requiredSystemFeatures = [ "recursive-nix" ];
+    nativeBuildInputs = [ pkgs.nix pkgs.jq ];
+  } ''
+    test "$(nix --version)" = 'nix (Nix) 2.34.6'
+    ${command}
+  '';
+  instantiate = seconds: ''timeout ${toString seconds} nix-instantiate --extra-experimental-features ca-derivations \
+    --option allow-import-from-derivation false --option max-call-depth 1000'';
   ordered = [
     { name = "sample"; member = "sample-bin"; bin = "sample-bin"; src = snapshot.outPath + "/sample_workspace"; }
     { name = "ripgrep"; member = "ripgrep"; bin = "rg"; src = pkgs.fetchFromGitHub {
@@ -32,33 +51,36 @@ let
         package = member;
         planOnly = true;
       };
-      args = { inherit name member bin; src = toString input; checkout = snapshot.outPath; nixpkgs = "${pkgs.path}"; };
-      flags = lib.concatStringsSep " " (lib.mapAttrsToList (key: value: "--argstr ${key} ${lib.escapeShellArg value}") args);
-      producer = pkgs.runCommand "fanout-${name}.drv" {
-        __contentAddressed = true;
-        outputHashMode = "text";
-        outputHashAlgo = "sha256";
-        requiredSystemFeatures = [ "recursive-nix" ];
-        nativeBuildInputs = [ pkgs.nix pkgs.jq ];
-      } ''
-        test "$(nix --version)" = 'nix (Nix) 2.34.6'
-        test "$(wc -c < ${plan})" -le 2097152
-        jq -e '(.crates | length) <= 256' ${plan} >/dev/null
-        drv=$(timeout 90 nix-instantiate --extra-experimental-features ca-derivations \
-          --option allow-import-from-derivation false --option max-call-depth 1000 \
-          ${snapshot.outPath}/experiments/dynamic-fanout/replay.nix ${flags} --argstr planPath ${plan})
+      replayArgs = { inherit name member bin; src = toString input; planPath = plan.outPath; };
+      producer = mkProducer "fanout-${name}" ''
+        ${planLimits plan}
+        drv=$(${instantiate 90} ${snapshot.outPath}/experiments/dynamic-fanout/replay.nix \
+          ${replayFlags (replayContext // replayArgs)})
         cp -- "$drv" "$out"
       '';
     in {
-      inherit name plan producer src;
-      ifd = replay (args // { planPath = plan.outPath; });
+      inherit name plan producer replayArgs src;
+      ifd = replay (replayContext // replayArgs);
       dynamic = builtins.outputOf producer.outPath "out";
     };
   graphs = map make (lib.take count ordered);
+  sharedName = "fanout-shared-${toString count}";
+  # Emit one text-addressed aggregate .drv; its inputs are the unchanged app drvs.
+  # Nix only permits one `out` for producers whose name ends in .drv.
+  sharedProducer = mkProducer sharedName ''
+    ${lib.concatMapStringsSep "\n" (g: planLimits g.plan) graphs}
+    drv=$(${instantiate (90 * count)} ${snapshot.outPath}/experiments/dynamic-fanout/shared-replay.nix \
+      ${replayFlags (replayContext // { apps = builtins.toJSON (map (g: g.replayArgs) graphs); })})
+    cp -- "$drv" "$out"
+  '';
   aggregate = route: pkgs.runCommand "fanout-${route}-${toString count}" { } ''
     mkdir -p "$out/bin"
     ${lib.concatMapStringsSep "\n" (graph: ''ln -s ${graph.${route}}/bin/* "$out/bin/"'') graphs}
   '';
+  requireDynamic = value:
+    assert builtins.nixVersion == "2.36.0";
+    assert builtins ? outputOf;
+    value;
 in
 assert builtins.currentSystem == system;
 assert builtins.elem count [ 1 2 4 ];
@@ -68,5 +90,9 @@ assert builtins.elem count [ 1 2 4 ];
   producers = builtins.listToAttrs (map (g: { inherit (g) name; value = g.producer; }) graphs);
   ifdGraphs = builtins.listToAttrs (map (g: { inherit (g) name; value = g.ifd; }) graphs);
   ifd = aggregate "ifd";
-  dynamic = assert builtins.nixVersion == "2.36.0"; assert builtins ? outputOf; aggregate "dynamic";
+  dynamic = requireDynamic (aggregate "dynamic");
+  inherit sharedProducer;
+  shared = requireDynamic (pkgs.runCommand "${sharedName}-result" { } ''
+    ln -s ${builtins.outputOf sharedProducer.outPath "out"} "$out"
+  '');
 }
