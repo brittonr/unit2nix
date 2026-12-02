@@ -1,0 +1,11 @@
+[package]
+name = "fixture-macro"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+configured-helper = { path = "../configured-helper" }
+observe-macro = { path = "../observe-macro" }
+
+[dev-dependencies]
+dev-driver = { path = "../dev-driver" }

@@ -1,12 +1,8 @@
 # Development shell for unit2nix
-{ pkgs }:
+{ pkgs, nightlyToolchain }:
 pkgs.mkShell {
   buildInputs = with pkgs; [
-    # Rust
-    rustc
-    cargo
-    clippy
-    rustfmt
+    (nightlyToolchain.override { extensions = [ "clippy" "rustfmt" ]; })
 
     # Git dep prefetching
     nix-prefetch-git
@@ -19,7 +15,7 @@ pkgs.mkShell {
   ];
 
   shellHook = ''
-    echo "unit2nix devshell"
+    echo "unit2nix devshell — Rust ${nightlyToolchain.version} (.#nightlyToolchain)"
     echo "  cargo build           Build unit2nix"
     echo "  cargo test            Run tests"
   '';

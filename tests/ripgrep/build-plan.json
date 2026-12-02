@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/tmp/ripgrep",
   "roots": [
     "path+file:///tmp/ripgrep#15.1.0"
   ],

@@ -18,6 +18,9 @@ struct PrefetchGitResult {
 ///
 /// crate-hashes.json keys have the format:
 ///   `{url}?rev={rev}#{crate}@{version}` or `{url}#{crate}@{version}`
+/// Exact revisions take precedence over unambiguous hexadecimal prefixes of
+/// at least seven characters. Revisionless keys are only usable for a URL
+/// with one distinct revision in the plan. Conflicting hashes are not used.
 ///
 /// The sha256 values are SRI hashes (e.g. `sha256-xxxx=`), which `pkgs.fetchgit`
 /// accepts directly.
@@ -40,38 +43,64 @@ pub fn apply_crate_hashes(plan: &mut NixBuildPlan, manifest_path: &Path) -> Resu
     let hashes: BTreeMap<String, String> = serde_json::from_str(&content)
         .with_context(|| format!("failed to parse {}", hashes_path.display()))?;
 
-    if hashes.is_empty() {
-        return Ok(());
-    }
-
-    // Index hashes by (url, rev) for fast lookup.
-    // Multiple crates from the same repo share the same hash.
-    // Also index by url alone for entries without ?rev= in the key.
-    let mut by_url_rev: BTreeMap<(String, String), String> = BTreeMap::new();
-    let mut by_url_only: BTreeMap<String, String> = BTreeMap::new();
+    let mut hashes_by_url = BTreeMap::<&str, BTreeMap<Option<&str>, Option<&str>>>::new();
     for (key, hash) in &hashes {
         if let Some((url, rev)) = parse_crate_hash_key(key) {
-            match rev {
-                Some(r) => { by_url_rev.entry((url, r)).or_insert_with(|| hash.clone()); }
-                None => { by_url_only.entry(url).or_insert_with(|| hash.clone()); }
+            record_hash(hashes_by_url.entry(url).or_default(), rev, Some(hash));
+        }
+    }
+
+    // Include already-hashed crates: their pinned revisions can make an
+    // otherwise matching prefix or revisionless key ambiguous.
+    let mut planned_by_url = BTreeMap::<&str, BTreeMap<&str, Vec<_>>>::new();
+    for crate_info in plan.crates.values_mut() {
+        if let Some(NixSource::Git { url, rev, sha256, .. }) = &mut crate_info.source {
+            if hashes_by_url.contains_key(url.as_str()) {
+                let targets = planned_by_url.entry(url).or_default().entry(rev).or_default();
+                if sha256.is_none() {
+                    targets.push(sha256);
+                }
             }
         }
     }
 
-    let mut applied = 0u32;
-    for crate_info in plan.crates.values_mut() {
-        if let Some(NixSource::Git {
-            url,
-            rev,
-            sha256: sha256 @ None,
-            ..
-        }) = &mut crate_info.source
-        {
-            let hash = by_url_rev.get(&(url.clone(), rev.clone()))
-                .or_else(|| by_url_only.get(url.as_str()));
+    let mut applied = 0;
+    for (url, planned_revs) in planned_by_url {
+        let candidates = &hashes_by_url[url];
+        let mut prefix_hashes = BTreeMap::new();
+        for (&key_rev, &hash) in candidates {
+            let Some(prefix) = key_rev else { continue };
+            if prefix.len() < 7 || !prefix.bytes().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+
+            // Prefix matches are adjacent in the ordered revision map.
+            let mut matching_revs = planned_revs.range(prefix..).map(|(&rev, _)| rev);
+            if let Some(rev) = matching_revs.next().filter(|rev| rev.starts_with(prefix)) {
+                if rev != prefix && rev.bytes().all(|c| c.is_ascii_hexdigit())
+                    && !matching_revs.next().is_some_and(|other| other.starts_with(prefix))
+                {
+                    record_hash(&mut prefix_hashes, rev, hash);
+                }
+            }
+        }
+
+        let legacy_hash = if planned_revs.len() == 1 {
+            candidates.get(&None)
+        } else {
+            None
+        };
+        for (rev, targets) in planned_revs {
+            let hash = candidates.get(&Some(rev))
+                .or_else(|| prefix_hashes.get(rev))
+                .or(legacy_hash)
+                .copied()
+                .flatten();
             if let Some(hash) = hash {
-                *sha256 = Some(hash.clone());
-                applied += 1;
+                for sha256 in targets {
+                    *sha256 = Some(hash.to_owned());
+                    applied += 1;
+                }
             }
         }
     }
@@ -83,27 +112,32 @@ pub fn apply_crate_hashes(plan: &mut NixBuildPlan, manifest_path: &Path) -> Resu
     Ok(())
 }
 
+// A present entry containing None represents a conflict. It must not fall
+// back to a less specific key.
+fn record_hash<'a, K: Ord>(index: &mut BTreeMap<K, Option<&'a str>>, key: K, hash: Option<&'a str>) {
+    index.entry(key)
+        .and_modify(|existing| {
+            if *existing != hash {
+                *existing = None;
+            }
+        })
+        .or_insert(hash);
+}
+
 /// Parse a crate-hashes.json key into (url, optional rev).
 ///
 /// Key formats:
 ///   `https://example.com/repo.git?rev=abc123#crate@1.0.0`
 ///   `https://example.com/repo.git#crate@1.0.0` (no rev in URL)
-fn parse_crate_hash_key(key: &str) -> Option<(String, Option<String>)> {
-    // Split on '#' — left side is URL (possibly with ?rev=), right is crate info
-    let url_part = key.split('#').next()?;
-
-    // Extract URL base and rev from query params
-    if let Some(query_start) = url_part.find('?') {
-        let base = &url_part[..query_start];
-        let query = &url_part[query_start + 1..];
-        let rev = query
-            .split('&')
-            .find_map(|param| param.strip_prefix("rev="));
-        Some((base.to_string(), rev.map(String::from)))
-    } else {
-        // No rev in URL — still usable, will match by URL alone
-        Some((url_part.to_string(), None))
+fn parse_crate_hash_key(key: &str) -> Option<(&str, Option<&str>)> {
+    let (url_part, _) = key.rsplit_once('#')?;
+    let (url, query) = url_part.split_once('?').unwrap_or((url_part, ""));
+    let mut revs = query.split('&').filter_map(|param| param.strip_prefix("rev="));
+    let rev = revs.next();
+    if url.is_empty() || rev == Some("") || revs.next().is_some() {
+        return None;
     }
+    Some((url, rev))
 }
 
 /// Run `nix-prefetch-git` to get the SHA256 of a git checkout.
@@ -269,12 +303,12 @@ mod tests {
         }
         NixBuildPlan {
             version: 1,
-            workspace_root: "/workspace".to_string(),
             roots: vec![],
             workspace_members: BTreeMap::new(),
             target: None,
             cargo_lock_hash: "hash".to_string(),
             inputs_hash: None,
+            manifest_hashes: BTreeMap::new(),
             crates: plan_crates,
         }
     }
@@ -291,7 +325,7 @@ mod tests {
         let key = "https://git.snix.dev/snix/snix.git?rev=180bfc4ce41a#nix-compat@0.1.0";
         let (url, rev) = parse_crate_hash_key(key).unwrap();
         assert_eq!(url, "https://git.snix.dev/snix/snix.git");
-        assert_eq!(rev, Some("180bfc4ce41a".to_string()));
+        assert_eq!(rev, Some("180bfc4ce41a"));
     }
 
     #[test]
@@ -299,7 +333,7 @@ mod tests {
         let key = "https://git.snix.dev/snix/snix.git?rev=180bfc4ce41ad25016aae2e3eb4e7af8c3d185ac#nix-compat@0.1.0";
         let (url, rev) = parse_crate_hash_key(key).unwrap();
         assert_eq!(url, "https://git.snix.dev/snix/snix.git");
-        assert_eq!(rev, Some("180bfc4ce41ad25016aae2e3eb4e7af8c3d185ac".to_string()));
+        assert_eq!(rev, Some("180bfc4ce41ad25016aae2e3eb4e7af8c3d185ac"));
     }
 
     #[test]
@@ -315,7 +349,14 @@ mod tests {
         let key = "https://github.com/s2-streamstore/mad-turmoil?rev=ef75169#mad-turmoil@0.2.0";
         let (url, rev) = parse_crate_hash_key(key).unwrap();
         assert_eq!(url, "https://github.com/s2-streamstore/mad-turmoil");
-        assert_eq!(rev, Some("ef75169".to_string()));
+        assert_eq!(rev, Some("ef75169"));
+    }
+
+    fn plan_hash<'a>(plan: &'a NixBuildPlan, pkg_id: &str) -> Option<&'a str> {
+        match &plan.crates[pkg_id].source {
+            Some(NixSource::Git { sha256, .. }) => sha256.as_deref(),
+            other => panic!("expected git source, got {other:?}"),
+        }
     }
 
     #[test]
@@ -345,29 +386,79 @@ mod tests {
     }
 
     #[test]
-    fn apply_crate_hashes_matches_url_only_and_shares_across_multiple_crates() {
+    fn revisionless_hash_only_applies_when_repo_has_one_revision() {
         let dir = tempfile::tempdir().unwrap();
         let manifest_path = write_hashes_fixture(
             &dir,
-            r#"{
-  "https://example.com/monorepo.git#crate-a@0.1.0": "sha256-shared"
-}"#,
+            r#"{"https://example.com/monorepo.git#crate-a@0.1.0": "sha256-shared"}"#,
         );
+        let url = "https://example.com/monorepo.git";
+        let mut mixed = make_plan_with_git_crates(vec![("a", url, "abc123"), ("b", url, "def456")]);
+        apply_crate_hashes(&mut mixed, &manifest_path).unwrap();
+        assert_eq!(plan_hash(&mixed, "a"), None);
+        assert_eq!(plan_hash(&mixed, "b"), None);
+
+        let mut shared = make_plan_with_git_crates(vec![("a", url, "abc123"), ("b", url, "abc123")]);
+        apply_crate_hashes(&mut shared, &manifest_path).unwrap();
+        assert_eq!(plan_hash(&shared, "a"), Some("sha256-shared"));
+        assert_eq!(plan_hash(&shared, "b"), Some("sha256-shared"));
+    }
+
+    #[test]
+    fn hashes_match_unique_prefix_with_exact_rev_taking_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = write_hashes_fixture(&dir, r#"{
+  "https://example.com/repo.git?rev=abcdef0#a@0.1.0": "sha256-short",
+  "https://example.com/repo.git?rev=abcdef0123456789abcdef0123456789abcdef01#a@0.1.0": "sha256-exact",
+  "https://example.com/repo.git?rev=fedcba9#b@0.1.0": "sha256-prefix"
+}"#);
+        let url = "https://example.com/repo.git";
         let mut plan = make_plan_with_git_crates(vec![
-            ("crate-a#0.1.0", "https://example.com/monorepo.git", "abc123"),
-            ("crate-b#0.1.0", "https://example.com/monorepo.git", "def456"),
+            ("a", url, "abcdef0123456789abcdef0123456789abcdef01"),
+            ("b", url, "fedcba9876543210fedcba9876543210fedcba98"),
+            ("other", "https://example.com/different.git", "fedcba9876543210fedcba9876543210fedcba98"),
         ]);
-
         apply_crate_hashes(&mut plan, &manifest_path).unwrap();
+        assert_eq!(plan_hash(&plan, "a"), Some("sha256-exact"));
+        assert_eq!(plan_hash(&plan, "b"), Some("sha256-prefix"));
+        assert_eq!(plan_hash(&plan, "other"), None);
+    }
 
-        for pkg_id in ["crate-a#0.1.0", "crate-b#0.1.0"] {
-            match &plan.crates[pkg_id].source {
-                Some(NixSource::Git { sha256, .. }) => {
-                    assert_eq!(sha256.as_deref(), Some("sha256-shared"), "pkg_id: {pkg_id}");
-                }
-                other => panic!("expected git source, got {other:?}"),
-            }
+    #[test]
+    fn ambiguous_and_too_short_prefixes_are_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = write_hashes_fixture(&dir, r#"{
+  "https://example.com/repo.git?rev=abcdef0#a@0.1.0": "sha256-ambiguous",
+  "https://example.com/repo.git?rev=fedcba#c@0.1.0": "sha256-too-short",
+  "https://example.com/repo.git?rev=#c@0.1.0": "sha256-malformed"
+}"#);
+        let url = "https://example.com/repo.git";
+        let mut plan = make_plan_with_git_crates(vec![
+            ("a", url, "abcdef0123456789abcdef0123456789abcdef01"),
+            ("b", url, "abcdef0fedcba987abcdef0123456789abcdef01"),
+            ("c", url, "fedcba9876543210fedcba9876543210fedcba98"),
+        ]);
+        if let Some(NixSource::Git { sha256, .. }) = &mut plan.crates.get_mut("b").unwrap().source {
+            *sha256 = Some("sha256-existing".to_owned());
         }
+        apply_crate_hashes(&mut plan, &manifest_path).unwrap();
+        assert_eq!(plan_hash(&plan, "a"), None);
+        assert_eq!(plan_hash(&plan, "b"), Some("sha256-existing"));
+        assert_eq!(plan_hash(&plan, "c"), None);
+    }
+
+    #[test]
+    fn conflicting_hashes_do_not_fall_back_to_less_specific_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest_path = write_hashes_fixture(&dir, r#"{
+  "https://example.com/repo.git?rev=abcdef0#a@0.1.0": "sha256-a",
+  "https://example.com/repo.git?rev=abcdef01#b@0.1.0": "sha256-b",
+  "https://example.com/repo.git#a@0.1.0": "sha256-legacy"
+}"#);
+        let url = "https://example.com/repo.git";
+        let mut plan = make_plan_with_git_crates(vec![("a", url, "abcdef0123456789abcdef0123456789abcdef01")]);
+        apply_crate_hashes(&mut plan, &manifest_path).unwrap();
+        assert_eq!(plan_hash(&plan, "a"), None);
     }
 
     #[test]

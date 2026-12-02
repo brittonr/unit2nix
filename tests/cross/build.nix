@@ -25,7 +25,6 @@ let
   vendor = import ../../lib/vendor.nix {
     inherit pkgs lib;
     cargoLock = sampleSrc + "/Cargo.lock";
-    crateHashesJson = null;
   };
 
   # Generate a cross build plan via IFD.

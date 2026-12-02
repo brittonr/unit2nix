@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/home/brittonr/git/unit2nix/sample_workspace",
   "roots": [
     "path+file:///home/brittonr/git/unit2nix/sample_workspace/sample-bin#0.1.0",
     "path+file:///home/brittonr/git/unit2nix/sample_workspace/sample-build-script#0.1.0",

@@ -115,20 +115,17 @@ cnp_build() {
 }
 
 # ---------------------------------------------------------------------------
-# unit2nix plugin (our own Nix native plugin — requires Nix 2.33)
+# unit2nix plugin (evaluate with its matching Nix build)
 # ---------------------------------------------------------------------------
 U2N_PLUGIN=""
-U2N_NIX233="$CNP_NIX233"  # reuse the same Nix 2.33
 HAS_U2N_PLUGIN=false
 
 U2N_PLUGIN=$(nix build "$ROOT#unit2nixPlugin" --print-out-paths --no-link 2>/dev/null) || true
-if [ -z "$U2N_NIX233" ]; then
-  U2N_NIX233=$(nix build nixpkgs#nixVersions.nix_2_33 --print-out-paths --no-link 2>/dev/null | grep -v man) || true
-fi
+U2N_NIX=$(nix build "$ROOT#unit2nixPlugin.nix" --print-out-paths --no-link 2>/dev/null | grep -v man) || true
 
-if [ -n "$U2N_PLUGIN" ] && [ -n "$U2N_NIX233" ]; then
+if [ -n "$U2N_PLUGIN" ] && [ -n "$U2N_NIX" ]; then
   HAS_U2N_PLUGIN=true
-  echo "==> unit2nix plugin detected (Nix 2.33 + native plugin)"
+  echo "==> unit2nix plugin detected with matching Nix"
 else
   echo "==> unit2nix plugin not available (skipping its benchmarks)"
 fi
@@ -144,13 +141,13 @@ NIX_U2N_PLUGIN="
 "
 
 u2n_plugin_instantiate() {
-  "$U2N_NIX233/bin/nix-instantiate" --quiet \
+  "$U2N_NIX/bin/nix-instantiate" --quiet \
     --option plugin-files "$U2N_PLUGIN/lib/nix/plugins/libunit2nix_plugin.so" \
     "$@"
 }
 
 u2n_plugin_build() {
-  "$U2N_NIX233/bin/nix-build" --no-out-link \
+  "$U2N_NIX/bin/nix-build" --no-out-link \
     --option plugin-files "$U2N_PLUGIN/lib/nix/plugins/libunit2nix_plugin.so" \
     "$@"
 }

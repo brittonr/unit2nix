@@ -1,7 +1,8 @@
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::cli::Cli;
@@ -18,9 +19,8 @@ fn cargo_lock_path(manifest_path: &Path) -> PathBuf {
 
 /// Run a cargo subcommand and return its stdout on success.
 ///
-/// Creates a `Command::new("cargo")` with the given args plus
-/// `--manifest-path`, runs it, checks the exit status, and returns
-/// stdout bytes on success or bails with stderr on failure.
+/// Adds `--manifest-path`, checks the exit status, and reports stderr when
+/// Cargo fails.
 ///
 /// Respects the `CARGO` environment variable if set (standard Cargo convention).
 ///
@@ -28,8 +28,33 @@ fn cargo_lock_path(manifest_path: &Path) -> PathBuf {
 /// Returns an error if the cargo command fails to execute or exits with
 /// a non-zero status code.
 pub fn run_cargo(args: &[&str], manifest_path: &Path, description: &str) -> Result<Vec<u8>> {
-    let cargo_bin = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let mut cmd = Command::new(&cargo_bin);
+    run_cargo_with(args, manifest_path, description, None)
+}
+
+pub(crate) fn cargo_program() -> OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
+}
+
+fn cargo_command(cargo_bin: Option<&OsStr>) -> Command {
+    match cargo_bin {
+        Some(program) => {
+            let mut cmd = Command::new(program);
+            // Keep Cargo's downstream `CARGO` value consistent with the selected
+            // executable, without changing the evaluator's environment.
+            cmd.env("CARGO", program);
+            cmd
+        }
+        None => Command::new(cargo_program()),
+    }
+}
+
+fn run_cargo_with(
+    args: &[&str],
+    manifest_path: &Path,
+    description: &str,
+    cargo_bin: Option<&OsStr>,
+) -> Result<Vec<u8>> {
+    let mut cmd = cargo_command(cargo_bin);
     cmd.args(args);
     cmd.arg("--manifest-path").arg(manifest_path);
 
@@ -38,26 +63,31 @@ pub fn run_cargo(args: &[&str], manifest_path: &Path, description: &str) -> Resu
         .with_context(|| format!("failed to run {description}"))?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let hint = if args.contains(&"--unit-graph") {
-            "\n\nhint: `cargo build --unit-graph` requires nightly Rust \
-             (`-Z unstable-options`). Is nightly installed and active?"
-        } else {
-            ""
-        };
-        if stdout.is_empty() {
-            bail!("{description} failed:\n{stderr}{hint}");
-        }
+        return Err(cargo_failure(args, description, &output.stderr, &output.stdout));
+    }
+
+    Ok(output.stdout)
+}
+
+fn cargo_failure(args: &[&str], description: &str, stderr: &[u8], stdout: &[u8]) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let stdout = String::from_utf8_lossy(stdout);
+    let hint = if args.contains(&"--unit-graph") {
+        "\n\nhint: `cargo build --unit-graph` requires nightly Rust \
+         (`-Z unstable-options`). Is nightly installed and active?"
+    } else {
+        ""
+    };
+    if stdout.is_empty() {
+        anyhow::anyhow!("{description} failed:\n{stderr}{hint}")
+    } else {
         let end = stdout
             .char_indices()
             .nth(500)
             .map_or(stdout.len(), |(i, _)| i);
         let preview = &stdout[..end];
-        bail!("{description} failed:\nstderr: {stderr}\nstdout (truncated): {preview}{hint}");
+        anyhow::anyhow!("{description} failed:\nstderr: {stderr}\nstdout (truncated): {preview}{hint}")
     }
-
-    Ok(output.stdout)
 }
 
 /// Append common CLI flags (features, target, bin, package, workspace) to an args vector.
@@ -147,10 +177,19 @@ fn cargo_metadata_args(cli: &Cli) -> Vec<String> {
 /// # Errors
 /// Returns an error if cargo fails or the output is not valid unit graph JSON.
 pub fn run_unit_graph(cli: &Cli) -> Result<UnitGraph> {
+    run_unit_graph_with_cargo(cli, None)
+}
+
+pub(crate) fn run_unit_graph_with_cargo(cli: &Cli, cargo_bin: Option<&OsStr>) -> Result<UnitGraph> {
     let args = unit_graph_args(cli);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let stdout = run_cargo(&arg_refs, &cli.manifest_path, "cargo build --unit-graph")?;
+    let stdout = run_cargo_with(
+        &arg_refs,
+        &cli.manifest_path,
+        "cargo build --unit-graph",
+        cargo_bin,
+    )?;
     serde_json::from_slice(&stdout).context("failed to parse unit graph JSON")
 }
 
@@ -162,10 +201,22 @@ pub fn run_unit_graph(cli: &Cli) -> Result<UnitGraph> {
 /// # Errors
 /// Returns an error if cargo fails or the output is not valid unit graph JSON.
 pub fn run_test_unit_graph(cli: &Cli) -> Result<UnitGraph> {
+    run_test_unit_graph_with_cargo(cli, None)
+}
+
+pub(crate) fn run_test_unit_graph_with_cargo(
+    cli: &Cli,
+    cargo_bin: Option<&OsStr>,
+) -> Result<UnitGraph> {
     let args = test_unit_graph_args(cli);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let stdout = run_cargo(&arg_refs, &cli.manifest_path, "cargo test --unit-graph")?;
+    let stdout = run_cargo_with(
+        &arg_refs,
+        &cli.manifest_path,
+        "cargo test --unit-graph",
+        cargo_bin,
+    )?;
     serde_json::from_slice(&stdout).context("failed to parse test unit graph JSON")
 }
 
@@ -180,9 +231,16 @@ pub fn run_test_unit_graph(cli: &Cli) -> Result<UnitGraph> {
 /// # Errors
 /// Returns an error if cargo fails or the output is not valid metadata JSON.
 pub fn run_cargo_metadata(cli: &Cli) -> Result<CargoMetadata> {
+    run_cargo_metadata_with_cargo(cli, None)
+}
+
+pub(crate) fn run_cargo_metadata_with_cargo(
+    cli: &Cli,
+    cargo_bin: Option<&OsStr>,
+) -> Result<CargoMetadata> {
     let args = cargo_metadata_args(cli);
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_cargo(&arg_refs, &cli.manifest_path, "cargo metadata")?;
+    let stdout = run_cargo_with(&arg_refs, &cli.manifest_path, "cargo metadata", cargo_bin)?;
     serde_json::from_slice(&stdout).context("failed to parse cargo metadata JSON")
 }
 
@@ -212,43 +270,12 @@ pub fn read_cargo_lock(manifest_path: &Path) -> Result<(CargoLock, String)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        cargo_metadata_args, read_cargo_lock, run_cargo, test_unit_graph_args, unit_graph_args,
+        cargo_command, cargo_failure, cargo_metadata_args, read_cargo_lock, test_unit_graph_args,
+        unit_graph_args,
     };
     use crate::cli::Cli;
-    use crate::test_support::env_lock;
+    use std::ffi::OsStr;
     use std::path::{Path, PathBuf};
-
-    fn write_fake_cargo(script_body: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fake-cargo");
-        std::fs::write(
-            &path,
-            format!("#!/usr/bin/env bash\nset -euo pipefail\n{script_body}\n"),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&path).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&path, perms).unwrap();
-        }
-        dir
-    }
-
-    fn with_fake_cargo<T>(script_body: &str, f: impl FnOnce() -> T) -> T {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-        let dir = write_fake_cargo(script_body);
-        let path = dir.path().join("fake-cargo");
-        let old = std::env::var_os("CARGO");
-        std::env::set_var("CARGO", &path);
-        let result = f();
-        match old {
-            Some(value) => std::env::set_var("CARGO", value),
-            None => std::env::remove_var("CARGO"),
-        }
-        result
-    }
 
     fn make_cli() -> Cli {
         Cli {
@@ -364,43 +391,48 @@ mod tests {
         );
     }
 
-    // #[test]
-    // fn run_cargo_failure_includes_unit_graph_hint() {
-    //     let err = with_fake_cargo("echo 'nightly exploded' >&2\nexit 1", || {
-    //         run_cargo(
-    //             &["build", "--unit-graph"],
-    //             Path::new("./Cargo.toml"),
-    //             "cargo build --unit-graph",
-    //         )
-    //         .unwrap_err()
-    //         .to_string()
-    //     });
+    #[test]
+    fn cargo_command_uses_explicit_executable_and_child_environment() {
+        let program = OsStr::new("/example/toolchain/bin/cargo");
+        let command = cargo_command(Some(program));
+        assert_eq!(command.get_program(), program);
+        assert_eq!(
+            command.get_envs().collect::<Vec<_>>(),
+            [(OsStr::new("CARGO"), Some(program))],
+        );
+    }
 
-    //     assert!(err.contains("nightly exploded"), "got: {err}");
-    //     assert!(
-    //         err.contains("requires nightly Rust"),
-    //         "unit-graph failures should include nightly hint: {err}"
-    //     );
-    // }
+    #[test]
+    fn cargo_failure_includes_unit_graph_hint() {
+        let err = cargo_failure(
+            &["build", "--unit-graph"],
+            "cargo build --unit-graph",
+            b"nightly unavailable",
+            b"",
+        )
+        .to_string();
+        assert!(err.contains("nightly unavailable"), "got: {err}");
+        assert!(err.contains("requires nightly Rust"), "got: {err}");
+    }
 
-    // #[test]
-    // fn run_cargo_failure_includes_stdout_preview() {
-    //     let preview = "x".repeat(700);
-    //     let script_body = format!("printf '%s' '{preview}'\necho 'bad metadata' >&2\nexit 1");
-    //     let err = with_fake_cargo(&script_body, || {
-    //         run_cargo(
-    //             &["metadata"],
-    //             Path::new("./Cargo.toml"),
-    //             "cargo metadata",
-    //         )
-    //         .unwrap_err()
-    //         .to_string()
-    //     });
-
-    //     assert!(err.contains("bad metadata"), "got: {err}");
-    //     assert!(err.contains("stdout (truncated):"), "got: {err}");
-    //     assert!(err.contains(&"x".repeat(100)), "stdout preview missing: {err}");
-    // }
+    #[test]
+    fn cargo_failure_includes_bounded_stdout_preview() {
+        let stdout = "é".repeat(700);
+        let err = cargo_failure(
+            &["metadata"],
+            "cargo metadata",
+            b"bad metadata",
+            stdout.as_bytes(),
+        )
+        .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "cargo metadata failed:\nstderr: bad metadata\nstdout (truncated): {}",
+                "é".repeat(500),
+            ),
+        );
+    }
 
     #[test]
     fn cargo_lock_hash_is_sha256_hex() {

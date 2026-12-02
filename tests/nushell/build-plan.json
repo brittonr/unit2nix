@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/tmp/unit2nix-validate/nushell",
   "roots": [
     "path+file:///tmp/unit2nix-validate/nushell#nu@0.111.1"
   ],

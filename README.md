@@ -30,7 +30,9 @@ nix run github:brittonr/unit2nix
 nix build
 ```
 
-The build plan embeds a `Cargo.lock` hash. If `Cargo.toml` or `Cargo.lock` changes, re-run `unit2nix` — Nix eval fails on hash mismatch.
+Regenerate the plan when `Cargo.toml` or `Cargo.lock` changes. Nix checks the
+lockfile hash and, for newly generated plans, the hashes of the workspace-local
+manifests recorded by Cargo. Older plans only check the lockfile.
 
 ## Flake integration
 
@@ -68,6 +70,10 @@ ws = unit2nix.lib.x86_64-linux.buildFromUnitGraphAuto {
 
 Plan is generated at eval time via [import-from-derivation](https://nix.dev/manual/nix/latest/language/import-from-derivation). Works everywhere except Hydra.
 
+### Native plugin (trusted projects only)
+
+The optional native plugin runs Cargo during evaluation with the evaluator's privileges, outside the Nix build sandbox. Do not enable it when evaluating untrusted flakes. Prefer checked-in plans, or sandboxed IFD where permitted. See [the native plugin trust model](docs/plugin-trust.md).
+
 ### flake-parts
 
 ```nix
@@ -92,6 +98,10 @@ Plan is generated at eval time via [import-from-derivation](https://nix.dev/manu
     };
 }
 ```
+
+In checked-in-plan mode, run `nix run .#update-plan` from the consumer flake
+root. It forces regeneration at the checkout-relative `unit2nix.resolvedJson`
+path. Pass options after `--`; use `--manifest-path` for a nested workspace.
 
 ### Overlay
 
@@ -165,10 +175,11 @@ cargo unit2nix --workspace
 nix build .#test.check.my-crate
 ```
 
-All public test attrs (`test.workspaceMembers`, `test.allWorkspaceMembers`, and
-`test.check`) use per-member test graphs. Only the selected member gets
-`devDependencies`, so a dev-dependency cycle in one workspace member does not
-poison unrelated members or the aggregate test attr.
+Test outputs use per-member test graphs, keeping dev-dependency cycles local
+to the selected member. New plans also keep Cargo's normal build features
+and edges separate from test configuration. Regenerate older plans to get
+that isolation. `test.check` fails if it finds no test binary and runs each
+binary from its crate directory.
 
 For single-crate projects, `--include-dev` is sufficient:
 
@@ -208,6 +219,16 @@ This fetch stores only the commit and its tree as canonical loose Git objects
 with a shallow boundary. A raw `nix-prefetch-git --leave-dotGit` hash is not
 interchangeable: Git refs, hooks and pack files change across fetches.
 
+For source-tree hashes in `crate-hashes.json`, prefer full commit IDs. A commit
+prefix of at least seven hexadecimal digits is accepted only when it identifies
+one revision for that URL. A legacy key without a revision applies only when
+the plan uses that URL at exactly one revision.
+
+An out-of-workspace Git path dependency can use its `origin` when the crate's
+subtree is clean and a locally cached `origin` tracking branch contains `HEAD`.
+This is an offline check; refresh tracking refs if needed. For a dirty or
+unpublished dependency, use `externalSources` to supply the intended source.
+
 ## CLI
 
 ```
@@ -242,7 +263,18 @@ Also available as `cargo unit2nix`.
 | Cross-compilation | One JSON per target | One JSON, filtered at eval |
 | Stability | Nightly (needs `--unit-graph`) | Stable Rust |
 
-unit2nix requires nightly Cargo for `--unit-graph`.
+unit2nix requires nightly Cargo for `--unit-graph`. The Nix-packaged CLI,
+plugin, and auto planner default to a pinned nightly. This does not switch
+ordinary crate builds from the nixpkgs compiler. For an explicit CLI override,
+point both `CARGO` and `RUSTC` at executables from the same nightly toolchain.
+
+The CLI reuses a plan only if its fingerprint still matches. The fingerprint
+covers the Cargo and compiler identities, lockfile, manifests, `crate-hashes.json`,
+and planning options (including `--no-locked`). It also covers toolchain selection
+files and Cargo configuration discovered from the **invocation directory**, its
+ancestors, and `CARGO_HOME`. When a relevant input cannot be tracked, such as
+an arbitrary compiler wrapper or a local registry, the CLI regenerates instead
+of reporting the old plan as current. Use `--force` to regenerate explicitly.
 
 ## Tested on
 

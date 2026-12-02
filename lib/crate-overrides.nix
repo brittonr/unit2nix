@@ -12,37 +12,14 @@
 { pkgs }:
 
 let
-  inherit (pkgs) lib stdenv;
-  isDarwin = stdenv.hostPlatform.isDarwin;
+  inherit (pkgs) lib;
+  registry = builtins.fromJSON (builtins.readFile ./crate-overrides.json);
 
   # Crates whose `links` field is Rust-internal and never needs native library
   # overrides. Used to suppress eval-time "missing override" warnings.
-  knownNoOverrideSet = {
-    "rayon-core" = true;
-    "prettyplease" = true;
-    "compiler_builtins" = true;
-    "rustc-std-workspace-core" = true;
-    "rustc-std-workspace-alloc" = true;
-    "wasm-bindgen-shared" = true;
-  };
+  knownNoOverrideSet = lib.genAttrs registry.knownNoOverride (_: true);
 
-  # Prefix patterns for links values that are Rust-internal.
-  knownNoOverridePrefixes = [
-    "ring_core_"      # ring's internal links values (e.g., ring_core_0_17_14_)
-  ];
-in
-{
-  # Set of crate names that have `links` but need no native override.
-  # Exported so build-from-unit-graph.nix can suppress warnings for these.
-  knownNoOverride = knownNoOverrideSet;
-
-  # Check if a crate is known to need no native override.
-  # Checks both exact crate name match and links value prefix patterns.
-  isKnownNoOverride = crateName: linksValue:
-    knownNoOverrideSet ? ${crateName}
-    || builtins.any (prefix: lib.hasPrefix prefix linksValue) knownNoOverridePrefixes;
-
-  # The override attrset, suitable for merging with defaultCrateOverrides.
+  # The locked Darwin stdenv already supplies the SDK and its frameworks.
   overrides = {
     # --- Crates NOT in nixpkgs defaultCrateOverrides ---
 
@@ -51,18 +28,12 @@ in
     # that tries to regenerate asm and fails when pregenerated/ dir exists.
     ring = attrs: {
       nativeBuildInputs = [ pkgs.perl ];
-      buildInputs = lib.optionals isDarwin [
-        pkgs.darwin.apple_sdk.frameworks.Security
-      ];
     };
 
     # tikv-jemalloc-sys: vendors and builds jemalloc from source.
     # Needs make for the vendored C build.
     tikv-jemalloc-sys = attrs: {
       nativeBuildInputs = [ pkgs.gnumake ];
-      buildInputs = lib.optionals isDarwin [
-        pkgs.darwin.apple_sdk.frameworks.Security
-      ];
     };
 
     # onig_sys: Oniguruma regex library bindings.
@@ -115,9 +86,24 @@ in
     # jemalloc-sys: jemalloc allocator (non-tikv variant).
     jemalloc-sys = attrs: {
       nativeBuildInputs = [ pkgs.gnumake ];
-      buildInputs = lib.optionals isDarwin [
-        pkgs.darwin.apple_sdk.frameworks.Security
-      ];
     };
   };
+in
+{
+  # Set of crate names that have `links` but need no native override.
+  # Exported so build-from-unit-graph.nix can suppress warnings for these.
+  knownNoOverride = knownNoOverrideSet;
+
+  # Check both exact crate name matches and links value prefix patterns.
+  isKnownNoOverride =
+    crateName: linksValue:
+    knownNoOverrideSet ? ${crateName}
+    || builtins.any (prefix: lib.hasPrefix prefix linksValue) registry.knownNoOverridePrefixes;
+
+  # Do not let the CLI's embedded notes drift from the Nix implementations.
+  # attrNames returns sorted names without evaluating the override functions.
+  overrides =
+    assert lib.assertMsg (builtins.attrNames overrides == builtins.attrNames registry.builtIns)
+      "unit2nix: built-in override names in crate-overrides.nix and crate-overrides.json must match";
+    overrides;
 }

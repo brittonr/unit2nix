@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/home/brittonr/git/unit2nix/tests/test-attrs-cycle",
   "roots": [
     "path+file:///home/brittonr/git/unit2nix/tests/test-attrs-cycle/cycle-a#0.1.0",
     "path+file:///home/brittonr/git/unit2nix/tests/test-attrs-cycle/cycle-b#0.1.0",

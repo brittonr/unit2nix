@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// Schema version for the build plan JSON output.
-pub const BUILD_PLAN_VERSION: u32 = 1;
+pub const BUILD_PLAN_VERSION: u32 = 2;
 
 /// Top-level build plan consumed by `build-from-unit-graph.nix`.
 ///
@@ -13,7 +13,6 @@ pub const BUILD_PLAN_VERSION: u32 = 1;
 #[serde(rename_all = "camelCase")]
 pub struct NixBuildPlan {
     pub version: u32,
-    pub workspace_root: String,
     pub roots: Vec<String>,
     /// Workspace member name → package ID (from cargo metadata).
     pub workspace_members: BTreeMap<String, String>,
@@ -28,6 +27,9 @@ pub struct NixBuildPlan {
     /// unit2nix version). Used by the CLI to skip regeneration when inputs are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inputs_hash: Option<String>,
+    /// SHA256 hashes of local manifests, keyed by workspace-relative paths.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub manifest_hashes: BTreeMap<String, String>,
     pub crates: BTreeMap<String, NixCrate>,
 }
 
@@ -40,33 +42,25 @@ pub struct NixCrate {
     pub edition: String,
     pub sha256: Option<String>,
     pub source: Option<NixSource>,
-    pub features: Vec<String>,
-    /// Host-platform features for cross-compilation builds.
-    ///
-    /// When a crate appears on both host and target platforms with different
-    /// feature sets (e.g., `indexmap` with `std` on host but not on a no_std
-    /// target), this field carries the host features. The primary `features`
-    /// field carries the target features.
-    ///
-    /// The Nix consumer uses this when building crates for the host platform
-    /// (build scripts, proc-macros) via `self.build`.
-    ///
-    /// Only populated when host and target features differ. When absent,
-    /// `features` applies to both platforms.
+    #[serde(flatten)]
+    pub config: NixCrateConfig,
+    /// Host context override, used for build dependencies and proc macros.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub host_features: Option<Vec<String>>,
-    pub dependencies: Vec<NixDep>,
-    pub build_dependencies: Vec<NixDep>,
+    pub host: Option<NixCrateConfig>,
+    /// Configuration from `cargo test`; absent when identical to the build graph.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test: Option<NixTestConfig>,
+    /// This package exists only in the test graph.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test_only: bool,
     /// Dev-only dependencies (only populated for workspace members when --include-dev is used).
     /// These are deps that appear in `cargo test --unit-graph` but not `cargo build --unit-graph`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dev_dependencies: Vec<NixDep>,
     pub proc_macro: bool,
-    pub build: Option<String>,
     pub lib_path: Option<String>,
     pub lib_name: Option<String>,
     pub lib_crate_types: Vec<String>,
-    pub crate_bin: Vec<NixBinTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub crate_tests: Vec<NixTestTarget>,
     pub links: Option<String>,
@@ -81,6 +75,26 @@ pub struct NixCrate {
     pub license: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
+}
+
+/// Settings for one Cargo graph and host/runtime role, separate from package/source identity.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NixCrateConfig {
+    pub features: Vec<String>,
+    pub dependencies: Vec<NixDep>,
+    pub build_dependencies: Vec<NixDep>,
+    pub build: Option<String>,
+    pub crate_bin: Vec<NixBinTarget>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NixTestConfig {
+    #[serde(flatten)]
+    pub config: NixCrateConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<NixCrateConfig>,
 }
 
 /// Where a crate's source comes from.
@@ -123,15 +137,18 @@ pub enum NixSource {
 }
 
 /// A dependency reference in the build plan.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NixDep {
     pub package_id: String,
     pub extern_crate_name: String,
+    /// An edge from a target unit to an ordinary host unit (explicit target graphs).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub host: bool,
 }
 
 /// A binary target within a crate.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NixBinTarget {
     pub name: String,
     pub path: String,

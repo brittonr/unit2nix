@@ -46,13 +46,20 @@ let
     builtins.attrValues byId;
 
   sourceType = pkg:
-    if lib.hasPrefix "registry+" pkg.source then "crates-io"
+    if pkg.source == "registry+https://github.com/rust-lang/crates.io-index"
+      || pkg.source == "sparse+https://index.crates.io/" then "crates-io"
     else if lib.hasPrefix "git+" pkg.source then "git"
-    else null;
+    else if lib.hasPrefix "registry+" pkg.source || lib.hasPrefix "sparse+" pkg.source then
+      builtins.throw ''
+        unit2nix: crate ${pkg.name}-${pkg.version} uses alternative registry: ${pkg.source}
+        Auto mode only vendors the crates.io registry. Use a precomputed plan with an explicit source for this crate.
+      ''
+    else
+      builtins.throw ''
+        unit2nix: crate ${pkg.name}-${pkg.version} has unsupported Cargo.lock source: ${pkg.source}
+      '';
 
-  packagesByType = lib.groupBy (pkg: sourceType pkg) (
-    builtins.filter (pkg: sourceType pkg != null) packages
-  );
+  packagesByType = lib.groupBy sourceType packages;
 
   # --- crates.io fetching ---
 

@@ -1,10 +1,11 @@
 use anyhow::{bail, Context, Result};
+use std::path::Path;
 
 use crate::cargo;
 use crate::cli::Cli;
 use crate::fingerprint;
 use crate::merge;
-use crate::output::NixBuildPlan;
+use crate::output::{NixBuildPlan, NixSource};
 use crate::overrides::{self, print_override_report};
 use crate::prefetch;
 
@@ -29,24 +30,31 @@ pub fn run(cli: &Cli) -> Result<()> {
         bail!("--workspace and --package cannot be used together");
     }
 
-    // Compute inputs fingerprint for incremental skipping.
-    // Skip the check when writing to stdout (user wants the output regardless).
-    let inputs_hash = if cli.stdout {
+    // Fail open to planning, never to a cache hit, when a planner input is
+    // unsupported or cannot be read. Stdout always emits fresh output.
+    let inputs = if cli.stdout {
         None
     } else {
-        let hash = fingerprint::compute_inputs_hash(cli)?;
-        if !cli.force {
-            if let Some(existing) = fingerprint::read_existing_inputs_hash(&cli.output) {
-                if existing == hash {
-                    eprintln!(
-                        "Build plan is up to date (use --force to regenerate)"
-                    );
+        match fingerprint::Inputs::collect(cli) {
+            Ok(inputs) => Some(inputs),
+            Err(error) => {
+                eprintln!("Incremental plan check disabled: {error:#}");
+                None
+            }
+        }
+    };
+    if !cli.force {
+        if let Some(inputs) = &inputs {
+            if let Ok(lock_hash) = inputs.lock_hash() {
+                if fingerprint::read_existing_inputs_hash(&cli.output).as_deref()
+                    == Some(inputs.with_lock_hash(&lock_hash).as_str())
+                {
+                    eprintln!("Build plan is up to date (use --force to regenerate)");
                     return Ok(());
                 }
             }
         }
-        Some(hash)
-    };
+    }
 
     let members_filter = cli.members_filter();
 
@@ -57,16 +65,6 @@ pub fn run(cli: &Cli) -> Result<()> {
     eprintln!("Running cargo metadata...");
     let metadata = cargo::run_cargo_metadata(cli)?;
     eprintln!("  {} packages", metadata.packages.len());
-
-    eprintln!("Reading Cargo.lock...");
-    let (lock, cargo_lock_hash) = cargo::read_cargo_lock(&cli.manifest_path)?;
-    eprintln!(
-        "  {} packages with checksums",
-        lock.package
-            .as_ref()
-            .map_or(0, |p| p.iter().filter(|p| p.checksum.is_some()).count())
-    );
-    eprintln!("  sha256: {cargo_lock_hash}");
 
     // --workspace implies --include-dev: the whole point of --workspace is
     // per-crate test support, which requires dev-deps for all members.
@@ -80,6 +78,19 @@ pub fn run(cli: &Cli) -> Result<()> {
     } else {
         None
     };
+
+    // Read the actual workspace lockfile after Cargo (which may update it if
+    // --no-locked is used), including when --manifest-path selects a member.
+    let workspace_manifest = Path::new(&metadata.workspace_root).join("Cargo.toml");
+    eprintln!("Reading Cargo.lock...");
+    let (lock, cargo_lock_hash) = cargo::read_cargo_lock(&workspace_manifest)?;
+    eprintln!(
+        "  {} packages with checksums",
+        lock.package
+            .as_ref()
+            .map_or(0, |p| p.iter().filter(|p| p.checksum.is_some()).count())
+    );
+    eprintln!("  sha256: {cargo_lock_hash}");
 
     eprintln!("Merging...");
     let mut plan = merge::merge(
@@ -99,13 +110,28 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     // Apply pre-computed hashes from crate-hashes.json (avoids nix-prefetch-git
     // calls inside sandboxed derivations where network is unavailable).
-    prefetch::apply_crate_hashes(&mut plan, &cli.manifest_path)?;
+    prefetch::apply_crate_hashes(&mut plan, &workspace_manifest)?;
 
     // Prefetch remaining git sources that weren't in crate-hashes.json
     prefetch::prefetch_git_sources(&mut plan)?;
 
-    // Store the inputs fingerprint so the next run can skip if unchanged
-    plan.inputs_hash = inputs_hash;
+    plan.manifest_hashes = fingerprint::manifest_hashes(&metadata)?;
+
+    // A plan with Git fetch fallbacks is usable, but must retry prefetch on
+    // the next invocation even if none of the planning inputs changed.
+    let complete = !plan.crates.values().any(|krate| {
+        matches!(&krate.source, Some(NixSource::Git { sha256, .. })
+            if sha256.as_deref().is_none_or(str::is_empty))
+    });
+    if complete {
+        if let Some(inputs) = inputs {
+            if inputs.covers(&metadata) {
+                plan.inputs_hash = Some(inputs.with_lock_hash(&plan.cargo_lock_hash));
+            } else {
+                eprintln!("Incremental plan check disabled: Cargo resolved manifests outside the fingerprint scan");
+            }
+        }
+    }
 
     let json = serde_json::to_string_pretty(&plan)?;
 

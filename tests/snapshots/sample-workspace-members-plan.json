@@ -1,5 +1,4 @@
 {
-  "version": 1,
   "target": null,
   "workspaceMembers": {
     "sample-bin": "path+file://<repo>/sample_workspace/sample-bin#0.1.0",

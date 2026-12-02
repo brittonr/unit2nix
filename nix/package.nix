@@ -4,8 +4,8 @@
   rustPlatform,
   symlinkJoin,
   makeWrapper,
-  cargo,
-  rustc,
+  nightlyToolchain,
+  git,
   nix-prefetch-git,
   nix,
   src,
@@ -30,6 +30,7 @@ let
         && baseName != "result";
     };
     cargoLock.lockFile = cargoLockFile;
+    nativeCheckInputs = [ git ];
     meta = {
       description = "Per-crate Nix build plans from Cargo's unit graph";
       license = lib.licenses.mit;
@@ -37,7 +38,7 @@ let
     };
   };
 in
-# Wrap the binary so nix-prefetch-git is available for git dep prefetching
+# Keep the CLI build toolchain separate from its Cargo unit-graph runtime.
 symlinkJoin {
   name = "unit2nix-${unwrapped.version}";
   paths = [ unwrapped ];
@@ -45,15 +46,19 @@ symlinkJoin {
   postBuild = ''
     for bin in $out/bin/unit2nix $out/bin/cargo-unit2nix; do
       wrapProgram "$bin" \
+        --set-default CARGO ${nightlyToolchain}/bin/cargo \
+        --set-default RUSTC ${nightlyToolchain}/bin/rustc \
         --suffix PATH : ${
           lib.makeBinPath [
-            cargo
-            rustc
+            git
             nix-prefetch-git
             nix
           ]
         }
     done
   '';
-  inherit (unwrapped) meta version;
+  inherit (unwrapped) version;
+  meta = unwrapped.meta // {
+    description = "${unwrapped.meta.description} (defaults to Rust ${nightlyToolchain.version})";
+  };
 }

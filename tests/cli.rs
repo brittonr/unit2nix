@@ -1,7 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
 use tempfile::tempdir;
 
@@ -17,37 +16,19 @@ fn cargo_bin() -> String {
     std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
 }
 
-fn target_dir() -> PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("target"))
-}
-
-fn build_bins_once() {
-    static BUILD: OnceLock<()> = OnceLock::new();
-    BUILD.get_or_init(|| {
-        let output = Command::new(cargo_bin())
-            .args(["build", "--bins", "--quiet"])
-            .current_dir(repo_root())
-            .output()
-            .unwrap_or_else(|e| panic!("failed to build test binaries: {e}"));
-        assert_success(&output, "cargo build --bins --quiet");
-    });
-}
-
 fn unit2nix_bin() -> PathBuf {
-    build_bins_once();
-    target_dir().join("debug/unit2nix")
+    PathBuf::from(env!("CARGO_BIN_EXE_unit2nix"))
 }
 
 fn cargo_unit2nix_bin() -> PathBuf {
-    build_bins_once();
-    target_dir().join("debug/cargo-unit2nix")
+    PathBuf::from(env!("CARGO_BIN_EXE_cargo-unit2nix"))
 }
 
 fn run_command(bin: &Path, args: &[&str], current_dir: &Path) -> Output {
     Command::new(bin)
         .args(args)
+        .env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
         .current_dir(current_dir)
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", bin.display()))
@@ -419,6 +400,21 @@ fn out_of_tree_git_path_dependency_becomes_git_source() {
             .unwrap(),
         "git remote add origin",
     );
+    assert_success(
+        &Command::new("git")
+            .args(["update-ref", "refs/remotes/origin/main", "HEAD"])
+            .current_dir(&sibling)
+            .output()
+            .unwrap(),
+        "record the locally known origin revision",
+    );
+    let rev = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&sibling)
+        .output()
+        .unwrap();
+    assert_success(&rev, "resolve sibling revision");
+    let rev = String::from_utf8(rev.stdout).unwrap();
 
     let app = temp.path().join("app");
     write_file(
@@ -428,6 +424,14 @@ fn out_of_tree_git_path_dependency_becomes_git_source() {
     write_file(
         &app.join("src/main.rs"),
         "fn main() { println!(\"{}\", sibling_crate::greeting()); }\n",
+    );
+    write_file(
+        &app.join("crate-hashes.json"),
+        &serde_json::json!({
+            format!("https://example.com/sibling-crate.git?rev={}", rev.trim()):
+                "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        })
+        .to_string(),
     );
     assert_success(
         &Command::new(cargo_bin())

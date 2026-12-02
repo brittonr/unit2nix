@@ -1,19 +1,28 @@
 //! Known -sys crate registry for `--check-overrides`.
 //!
-//! Maps crate names to human-readable notes about what native libraries they need.
-//! This is a compiled-in registry — it does not need to match the Nix-side
-//! `lib/crate-overrides.nix` exactly, but should cover the same common cases.
+//! Built-in coverage and known exceptions are shared with the Nix builder.
+//! The nixpkgs entries are advisory: the CLI does not evaluate the caller's package set.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::output::NixBuildPlan;
 
-/// A known crate entry: human-readable note about what native libraries it needs.
-/// All crates in this registry are covered by nixpkgs `defaultCrateOverrides`
-/// or unit2nix's built-in overrides (`lib/crate-overrides.nix`).
-type KnownCrate = &'static str;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OverrideRegistry {
+    built_ins: BTreeMap<String, String>,
+    nixpkgs: BTreeMap<String, String>,
+    known_no_override: Vec<String>,
+    known_no_override_prefixes: Vec<String>,
+}
+
+static REGISTRY: LazyLock<OverrideRegistry> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../lib/crate-overrides.json"))
+        .expect("invalid embedded crate-overrides.json")
+});
 
 /// Override status for a single crate in the report.
 #[derive(Debug, Serialize)]
@@ -36,64 +45,25 @@ pub struct OverrideReport {
     pub crates: Vec<CrateOverrideStatus>,
 }
 
-/// Crates whose `links` field is Rust-internal and never need native overrides.
-const KNOWN_NO_OVERRIDE: &[&str] = &[
-    "rayon-core",
-    "prettyplease",
-    "compiler_builtins",
-    "rustc-std-workspace-core",
-    "rustc-std-workspace-alloc",
-];
+impl OverrideRegistry {
+    fn is_known_no_override(&self, crate_name: &str, links_value: &str) -> bool {
+        self.known_no_override.iter().any(|name| name == crate_name)
+            || self
+                .known_no_override_prefixes
+                .iter()
+                .any(|prefix| links_value.starts_with(prefix.as_str()))
+    }
 
-/// Prefix patterns for links values that are Rust-internal.
-const KNOWN_NO_OVERRIDE_PREFIXES: &[&str] = &["ring_core_"];
-
-fn is_known_no_override(crate_name: &str, links_value: &str) -> bool {
-    KNOWN_NO_OVERRIDE.contains(&crate_name)
-        || KNOWN_NO_OVERRIDE_PREFIXES
-            .iter()
-            .any(|prefix| links_value.starts_with(prefix))
-}
-
-/// Build the known-crate registry.
-///
-/// Every entry here is covered by either nixpkgs `defaultCrateOverrides`
-/// or unit2nix's built-in overrides (`lib/crate-overrides.nix`).
-fn known_crates() -> BTreeMap<&'static str, KnownCrate> {
-    BTreeMap::from([
-        // Covered by nixpkgs defaultCrateOverrides
-        ("openssl-sys", "needs pkg-config + openssl.dev"),
-        ("libgit2-sys", "needs pkg-config + libgit2"),
-        ("libz-sys", "needs pkg-config + zlib"),
-        ("libsqlite3-sys", "needs pkg-config + sqlite.dev"),
-        ("libssh2-sys", "needs pkg-config + libssh2"),
-        ("curl-sys", "needs pkg-config + curl"),
-        ("libdbus-sys", "needs pkg-config + dbus"),
-        ("prost-build", "needs protobuf compiler"),
-        ("rdkafka-sys", "needs pkg-config + rdkafka"),
-        ("pq-sys", "needs pkg-config + postgresql"),
-        ("alsa-sys", "needs pkg-config + alsa-lib"),
-        ("freetype-sys", "needs pkg-config + freetype"),
-        ("expat-sys", "needs pkg-config + expat"),
-        ("libudev-sys", "needs pkg-config + udev"),
-        ("aws-lc-sys", "needs cmake + go"),
-        // Covered by unit2nix built-in overrides (lib/crate-overrides.nix)
-        ("ring", "needs perl for build script assembly compilation"),
-        ("tikv-jemalloc-sys", "needs make for vendored jemalloc build"),
-        ("jemalloc-sys", "needs make for vendored jemalloc build"),
-        ("onig_sys", "needs pkg-config + oniguruma"),
-        ("librocksdb-sys", "needs cmake + rocksdb"),
-        ("zstd-sys", "needs pkg-config + zstd"),
-        ("bzip2-sys", "needs pkg-config + bzip2"),
-        ("lzma-sys", "needs pkg-config + xz/lzma"),
-    ])
+    fn note(&self, crate_name: &str) -> Option<&String> {
+        self.built_ins
+            .get(crate_name)
+            .or_else(|| self.nixpkgs.get(crate_name))
+    }
 }
 
 /// Analyze override coverage for a build plan and return a structured report.
 #[must_use]
 pub fn check_overrides(plan: &NixBuildPlan) -> OverrideReport {
-    let registry = known_crates();
-
     let mut with_links: Vec<(&str, &str)> = Vec::new();
     for crate_info in plan.crates.values() {
         if let Some(ref links) = crate_info.links {
@@ -106,30 +76,31 @@ pub fn check_overrides(plan: &NixBuildPlan) -> OverrideReport {
     let mut covered_count = 0;
     let mut no_override_count = 0;
     let mut missing_count = 0;
-    let mut crate_statuses = Vec::new();
+    let mut crate_statuses = Vec::with_capacity(with_links.len());
 
-    for (crate_name, links_value) in &with_links {
-        if is_known_no_override(crate_name, links_value) {
+    for &(crate_name, links_value) in &with_links {
+        let registry = &*REGISTRY;
+        if registry.is_known_no_override(crate_name, links_value) {
             no_override_count += 1;
             crate_statuses.push(CrateOverrideStatus {
-                name: (*crate_name).to_string(),
-                links: (*links_value).to_string(),
+                name: crate_name.to_string(),
+                links: links_value.to_string(),
                 status: "no-override-needed",
                 note: Some("Rust-internal".to_string()),
             });
-        } else if let Some(note) = registry.get(crate_name) {
+        } else if let Some(note) = registry.note(crate_name) {
             covered_count += 1;
             crate_statuses.push(CrateOverrideStatus {
-                name: (*crate_name).to_string(),
-                links: (*links_value).to_string(),
+                name: crate_name.to_string(),
+                links: links_value.to_string(),
                 status: "covered",
-                note: Some((*note).to_string()),
+                note: Some(note.clone()),
             });
         } else {
             missing_count += 1;
             crate_statuses.push(CrateOverrideStatus {
-                name: (*crate_name).to_string(),
-                links: (*links_value).to_string(),
+                name: crate_name.to_string(),
+                links: links_value.to_string(),
                 status: "unknown",
                 note: None,
             });
@@ -233,12 +204,12 @@ mod tests {
         }
         NixBuildPlan {
             version: 1,
-            workspace_root: "/workspace".to_string(),
             roots: vec![],
             workspace_members: BTreeMap::new(),
             target: None,
             cargo_lock_hash: String::new(),
             inputs_hash: None,
+            manifest_hashes: BTreeMap::new(),
             crates: plan_crates,
         }
     }
@@ -255,6 +226,33 @@ mod tests {
         assert_eq!(report.no_override_needed, 1, "ring_core_ prefix is known-no-override");
         assert_eq!(report.missing, 1, "my-custom-sys is unknown");
         assert_eq!(report.covered, 0);
+    }
+
+    #[test]
+    fn report_uses_shared_override_registry() {
+        let plan = make_plan(vec![
+            ("wasm-bindgen-shared", Some("wasm_bindgen")),
+            ("liblzma-sys", Some("lzma")),
+            ("clang-sys", Some("clang")),
+        ]);
+        let report = check_overrides(&plan);
+        assert_eq!(report.total, 3);
+        assert_eq!(report.covered, 2);
+        assert_eq!(report.no_override_needed, 1);
+        assert_eq!(report.missing, 0);
+        let statuses: Vec<_> = report
+            .crates
+            .iter()
+            .map(|entry| (entry.name.as_str(), entry.status))
+            .collect();
+        assert_eq!(
+            statuses,
+            [
+                ("clang-sys", "covered"),
+                ("liblzma-sys", "covered"),
+                ("wasm-bindgen-shared", "no-override-needed"),
+            ]
+        );
     }
 
     #[test]

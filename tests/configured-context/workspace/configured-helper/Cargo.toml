@@ -1,0 +1,11 @@
+[package]
+name = "configured-helper"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+host-only = { path = "../host-only", optional = true }
+
+[features]
+host = ["dep:host-only"]
+dev = []

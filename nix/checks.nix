@@ -34,6 +34,58 @@
       src = ./.. + "/sample_workspace";
     }).allWorkspaceMembers;
 
+  auto-planner-paths = import ../tests/auto-planner-paths/build.nix { inherit pkgs unit2nix; };
+
+  # Unknown sources must fail evaluation, not pick the workspace or crates.io.
+  unsupported-sources =
+    let
+      resolve = import ../lib/fetch-source.nix { inherit pkgs; src = ../sample_workspace; };
+      crate = { crateName = "sample-crate"; version = "1.0.0"; };
+      rejects = value: !(builtins.tryEval value).success;
+      rejectsRegistry = source:
+        let
+          cargoLock = builtins.toFile "unsupported-registry.lock" ''
+            version = 4
+            [[package]]
+            name = "sample-crate"
+            version = "1.0.0"
+            source = "${source}"
+            checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+          '';
+          vendor = import ../lib/vendor.nix { inherit pkgs cargoLock; };
+        in
+        rejects vendor.vendoredSources;
+    in
+    assert rejects (resolve (crate // { source = null; }));
+    assert rejects (resolve (crate // { source = { path = "."; }; }));
+    assert rejectsRegistry "registry+https://registry.example/index";
+    assert rejectsRegistry "sparse+https://registry.example/index/";
+    pkgs.writeText "unsupported-sources" "unsupported sources rejected\n";
+
+  unsupported-plan-version =
+    let
+      src = ../sample_workspace;
+      plan = builtins.fromJSON (builtins.readFile (src + "/build-plan.json"));
+      build = resolvedData: (buildFromUnitGraph { inherit pkgs src resolvedData; }).allWorkspaceMembers.drvPath;
+    in
+    assert (builtins.tryEval (build plan)).success;
+    assert !(builtins.tryEval (build (plan // { version = 999; }))).success;
+    pkgs.writeText "unsupported-plan-version" "unsupported plan version rejected\n";
+
+  stale-manifest =
+    let
+      src = ../sample_workspace;
+      manifest = "sample-lib/Cargo.toml";
+      plan = builtins.fromJSON (builtins.readFile (src + "/build-plan.json"));
+      evaluate = hash: (buildFromUnitGraph {
+        inherit pkgs src;
+        resolvedData = plan // { manifestHashes.${manifest} = hash; };
+      }).allWorkspaceMembers.drvPath;
+    in
+    assert (builtins.tryEval (evaluate (builtins.hashFile "sha256" (src + "/${manifest}")))).success;
+    assert !(builtins.tryEval (evaluate (builtins.hashString "sha256" "old manifest"))).success;
+    pkgs.writeText "stale-manifest" "stale manifest rejected\n";
+
   # Override coverage check: verify no unknown -sys crates in bat's plan
   check-overrides-bat = pkgs.runCommand "check-overrides-bat" {
     nativeBuildInputs = [

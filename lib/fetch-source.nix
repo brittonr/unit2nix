@@ -26,11 +26,20 @@
 crateInfo:
 let
   source = crateInfo.source or null;
-  sourceType = if source == null then "local" else source.type or "local";
+  sourceType =
+    if !(builtins.isAttrs source) || !(builtins.isString (source.type or null)) then
+      builtins.throw ''
+        unit2nix: crate ${crateInfo.crateName}-${crateInfo.version} lacks an explicit source type.
+        Regenerate the build plan with unit2nix; workspace-local crates must declare a local source.
+      ''
+    else source.type;
 in
-if sourceType == "local" || sourceType == null then
+if sourceType == "local" then
   let
-    relPath = if source == null then "." else source.path or ".";
+    relPath =
+      if !(builtins.isString (source.path or null)) || source.path == "" then
+        builtins.throw "unit2nix: local source for ${crateInfo.crateName}-${crateInfo.version} lacks a path"
+      else source.path;
     isAbsolute = builtins.substring 0 1 relPath == "/";
     isNixStorePath = pkgs.lib.hasPrefix "/nix/store/" relPath;
     hasExternalOverride = isAbsolute && externalSources ? ${relPath};
@@ -51,8 +60,8 @@ if sourceType == "local" || sourceType == null then
 
           This path is not available inside the Nix sandbox. Fix options:
 
-          1. Regenerate the build plan — the CLI now auto-resolves out-of-tree
-             path deps as git sources when the directory is a git repo:
+          1. If the dependency is in Git, make sure its working tree is clean
+             and HEAD is reachable from an origin tracking branch, then regenerate:
                nix run .#update-plan
 
           2. Provide the source via externalSources in your flake.nix:
