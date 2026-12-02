@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["fixture-build", "fixture-macro"]
+exclude = ["configured-helper", "host-only", "dev-driver", "observe-macro"]

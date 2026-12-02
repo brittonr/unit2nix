@@ -1,3 +1,5 @@
+#include <memory>
+
 #include <nix/expr/eval.hh>
 #include <nix/expr/primops.hh>
 #include <nix/expr/value.hh>
@@ -32,17 +34,15 @@ static void prim_resolveUnitGraph(EvalState &state, const PosIdx pos,
 
     int rc = resolve_unit_graph(inputStr.c_str(), &resultJson, &errorMsg);
 
-    if (rc != 0) {
-        std::string err = errorMsg ? errorMsg : "unknown error";
-        if (errorMsg) free_string(errorMsg);
-        state.error<EvalError>("resolveUnitGraph: %s", err).atPos(pos).debugThrow();
+    using RustString = std::unique_ptr<char, decltype(&free_string)>;
+    const RustString result(resultJson, &free_string);
+    const RustString error(errorMsg, &free_string);
+
+    if (rc != 0 || !result || error) {
+        const char *message = error ? error.get() : (rc != 0 ? "unknown error" : "missing result");
+        state.error<EvalError>("resolveUnitGraph: %s", message).atPos(pos).debugThrow();
     }
-
-    // Parse the result JSON into a Nix value
-    std::string result(resultJson);
-    free_string(resultJson);
-
-    parseJSON(state, result, v);
+    parseJSON(state, result.get(), v);
 }
 
 static RegisterPrimOp rp({
@@ -51,15 +51,20 @@ static RegisterPrimOp rp({
     .arity = 1,
     .doc = R"(
       Resolve a Cargo workspace via unit-graph into a build plan attrset.
-      
+
+      Trusted workspaces only: runs Cargo during evaluation with the evaluator's
+      privileges, outside the Nix build sandbox. Cargo can execute programs
+      selected by its configuration.
+
       Accepts an attrset with:
       - manifestPath: path to Cargo.toml
       - target: optional target triple string
       - includeDev: whether to include dev dependencies (default: false)
+      - workspace: resolve all workspace members and include dev dependencies
       - features, allFeatures, noDefaultFeatures: feature controls
       - bin, package, members: build filtering options
       
       Returns a NixBuildPlan attrset compatible with build-from-unit-graph.nix.
     )",
-    .fun = prim_resolveUnitGraph,
+    .impl = prim_resolveUnitGraph,
 });

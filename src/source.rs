@@ -1,4 +1,7 @@
-use anyhow::{bail, Result};
+use std::path::Path;
+use std::process::Command;
+
+use anyhow::{bail, Context, Result};
 
 use crate::output::NixSource;
 
@@ -21,6 +24,9 @@ fn parse_git_url(s: &str) -> Option<ParsedGitUrl> {
     let without_prefix = s.strip_prefix("git+")?;
     let (url_part, fragment) = without_prefix.rsplit_once('#')?;
     let (base_url, query) = url_part.split_once('?').unwrap_or((url_part, ""));
+    if base_url.is_empty() || fragment.is_empty() {
+        return None;
+    }
 
     let rev_query = query
         .split('&')
@@ -34,6 +40,23 @@ fn parse_git_url(s: &str) -> Option<ParsedGitUrl> {
     })
 }
 
+/// Cargo represents crates.io with either the git index or the sparse index.
+/// Match the entire source ID so a lookalike alternative registry never gets
+/// downloaded from static.crates.io.
+fn registry_source(source: &str) -> Option<NixSource> {
+    match source {
+        "registry+https://github.com/rust-lang/crates.io-index" | "sparse+https://index.crates.io/" => {
+            Some(NixSource::CratesIo)
+        }
+        _ => {
+            let index = source
+                .strip_prefix("registry+")
+                .or_else(|| source.strip_prefix("sparse+"))?;
+            (!index.is_empty()).then(|| NixSource::Registry { index: index.to_owned() })
+        }
+    }
+}
+
 /// Parse source string from cargo metadata into a [`NixSource`].
 ///
 /// For git dependencies, computes `sub_dir` from the `manifest_path` relative
@@ -43,18 +66,19 @@ fn parse_git_url(s: &str) -> Option<ParsedGitUrl> {
 /// - `Ok(Some(...))` — known source type resolved successfully.
 /// - `Ok(None)` — source field is `None` in metadata but `manifest_path` is empty
 ///   (shouldn't happen in practice; local deps always have a `manifest_path`).
-/// - `Err(...)` — unknown or malformed source type. Callers should fall back to
-///   `infer_source_from_pkg_id` or propagate the error.
+/// - `Err(...)` — unknown or malformed source type. Explicit metadata takes
+///   precedence over package ID inference; callers should propagate the error.
 ///
 /// # Errors
 /// Returns an error for unknown or malformed source strings.
 pub fn parse_source(source: Option<&str>, manifest_path: &str, workspace_root: &str) -> Result<Option<NixSource>> {
     match source {
+        None if manifest_path.is_empty() => Ok(None),
         None => {
             // Local path dependency — compute relative path from workspace root
-            let manifest = std::path::Path::new(manifest_path);
-            let crate_dir = manifest.parent().unwrap_or_else(|| std::path::Path::new("."));
-            let ws = std::path::Path::new(workspace_root);
+            let manifest = Path::new(manifest_path);
+            let crate_dir = manifest.parent().unwrap_or_else(|| Path::new("."));
+            let ws = Path::new(workspace_root);
             match crate_dir.strip_prefix(ws) {
                 Ok(rel) => {
                     let path = if rel.as_os_str().is_empty() {
@@ -68,29 +92,18 @@ pub fn parse_source(source: Option<&str>, manifest_path: &str, workspace_root: &
                     // Out-of-tree path dependency — try to resolve as a git source
                     // so the Nix build can fetch it without access to the local filesystem.
                     match resolve_out_of_tree_git(crate_dir) {
-                        Some(git_source) => Ok(Some(git_source)),
-                        None => {
+                        Ok(git_source) => Ok(Some(git_source)),
+                        Err(reason) => {
                             let abs = crate_dir.to_string_lossy().into_owned();
                             eprintln!(
-                                "warning: out-of-tree path dependency at {abs} is not in a git repo.\n  \
-                                 The Nix build will fail unless you provide this source via externalSources.\n  \
-                                 Consider converting this to a git dependency in Cargo.toml."
+                                "warning: cannot use a Git snapshot for out-of-tree path dependency at {abs}: {reason:#}\n  \
+                                 Use externalSources to provide this directory to Nix, or commit and push its changes\n  \
+                                 to origin, refresh the origin tracking refs, and regenerate the build plan."
                             );
                             Ok(Some(NixSource::Local { path: abs }))
                         }
                     }
                 }
-            }
-        }
-        Some(s) if s.starts_with("registry+") => {
-            // Extract registry URL for non-crates.io registries
-            let registry_url = s.strip_prefix("registry+").unwrap_or("");
-            if registry_url == "https://github.com/rust-lang/crates.io-index" {
-                Ok(Some(NixSource::CratesIo))
-            } else {
-                Ok(Some(NixSource::Registry {
-                    index: registry_url.to_string(),
-                }))
             }
         }
         Some(s) if s.starts_with("git+") => {
@@ -102,6 +115,9 @@ pub fn parse_source(source: Option<&str>, manifest_path: &str, workspace_root: &
             Ok(Some(NixSource::Git { url: parsed.url, rev, sub_dir, sha256: None }))
         }
         Some(s) => {
+            if let Some(registry) = registry_source(s) {
+                return Ok(Some(registry));
+            }
             bail!(
                 "unknown source type in cargo metadata: {s}\n\
                  This likely means a newer Cargo source format that unit2nix doesn't handle yet."
@@ -117,58 +133,75 @@ pub fn parse_source(source: Option<&str>, manifest_path: &str, workspace_root: &
 /// current commit, and subdirectory. This lets the Nix build fetch the source via `fetchgit`
 /// instead of relying on an absolute filesystem path that won't exist in the Nix sandbox.
 ///
-/// Returns `None` if the path is not inside a git repo or the repo has no remote.
-#[must_use]
-fn resolve_out_of_tree_git(crate_dir: &std::path::Path) -> Option<NixSource> {
-    use std::process::Command;
+/// A dirty worktree or a commit not known locally to be reachable from origin
+/// must stay a path dependency so it can be supplied via `externalSources`.
+pub(crate) fn resolve_out_of_tree_git(crate_dir: &Path) -> Result<NixSource> {
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(crate_dir)
+            .args(["--no-optional-locks", "--no-replace-objects"])
+            // Do not contact remotes, even if this Git version tries to fetch
+            // missing objects from a promisor remote in a partial clone.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .args(args)
+            .output()
+            .with_context(|| format!("could not run git {}", args[0]))?;
+        if !output.status.success() {
+            bail!(
+                "git {} failed: {}",
+                args[0],
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        String::from_utf8(output.stdout).context("Git output was not valid UTF-8")
+    };
 
-    // Find the git repo root
-    let git_root = Command::new("git")
-        .args(["-C", &crate_dir.to_string_lossy(), "rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
+    let prefix = git(&["rev-parse", "--show-prefix"])?;
+    let prefix = prefix.strip_suffix('\n').unwrap_or(&prefix);
+    let sub_dir = (!prefix.is_empty()).then(|| prefix.trim_end_matches('/').to_owned());
 
-    // Get the current HEAD commit
-    let rev = Command::new("git")
-        .args(["-C", &git_root, "rev-parse", "HEAD"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())?;
+    let status = git(&[
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+        "--",
+        ".",
+    ])?;
+    if !status.is_empty() {
+        bail!("the dependency worktree is dirty (staged, unstaged, or untracked changes)");
+    }
 
-    // Get the remote URL (try origin first, fall back to first remote)
-    let url = Command::new("git")
-        .args(["-C", &git_root, "remote", "get-url", "origin"])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())?;
+    let rev = git(&["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let rev = rev.trim().to_owned();
+    let origin = git(&["remote", "get-url", "origin"]).context("no usable origin remote")?;
+    let origin = origin.trim();
+    if origin.is_empty() {
+        bail!("origin remote has no URL");
+    }
 
-    // Normalize SSH URLs to HTTPS for nix-prefetch-git compatibility
-    let url = normalize_git_url(&url);
+    // Local remote-tracking branches are evidence, not a live verification:
+    // they can be stale. Do not count local branches, tags, or other remotes.
+    let tracking_refs = git(&[
+        "for-each-ref",
+        "--contains",
+        &rev,
+        "--format=%(refname)",
+        "refs/remotes/origin/",
+    ])?;
+    if !tracking_refs.lines().any(|name| name != "refs/remotes/origin/HEAD") {
+        bail!("HEAD ({rev}) is not contained in any local origin tracking branch; it may not be pushed");
+    }
 
-    // Compute subdirectory within the repo
-    let git_root_path = std::path::Path::new(&git_root);
-    let sub_dir = crate_dir.strip_prefix(git_root_path).ok().and_then(|rel| {
-        let s = rel.to_string_lossy().into_owned();
-        if s.is_empty() { None } else { Some(s) }
-    });
-
-    let crate_name = crate_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-
-    eprintln!(
-        "  → resolved out-of-tree path dep '{crate_name}' as git: {url} @ {}{}",
-        &rev[..rev.len().min(12)],
-        sub_dir.as_ref().map_or(String::new(), |d| format!(" (subdir: {d})"))
-    );
-
-    Some(NixSource::Git { url, rev, sub_dir, sha256: None })
+    let url = normalize_git_url(origin);
+    Ok(NixSource::Git {
+        url,
+        rev,
+        sub_dir,
+        sha256: None,
+    })
 }
 
 /// Normalize a git remote URL for use with `nix-prefetch-git`.
@@ -226,35 +259,27 @@ pub fn compute_git_subdir(manifest_path: &str) -> Option<String> {
 /// Some crates appear in the unit graph but not in `cargo metadata` (e.g.,
 /// transitive deps pulled in by feature-specific resolution that metadata's
 /// resolver doesn't include). The `pkg_id` format encodes the source:
-/// - `registry+https://...#name@version` → crates.io or alternative registry
+/// - `registry+https://...#name@version` or `sparse+https://...#name@version` → registry
 /// - `path+file:///...#version` → local
 /// - `git+https://...?rev=HASH#name@version` → git (rev from query param)
 /// - `git+https://...#HASH` → git (rev from fragment)
 #[must_use]
 pub fn infer_source_from_pkg_id(pkg_id: &str) -> Option<NixSource> {
-    if pkg_id.starts_with("registry+https://github.com/rust-lang/crates.io-index") {
-        Some(NixSource::CratesIo)
-    } else if pkg_id.starts_with("registry+") {
-        let registry_url = pkg_id
-            .strip_prefix("registry+")?
-            .split('#')
-            .next()?;
-        Some(NixSource::Registry {
-            index: registry_url.to_string(),
-        })
+    if let Some(registry) = registry_source(pkg_id.split('#').next()?) {
+        Some(registry)
     } else if pkg_id.starts_with("git+") {
         let parsed = parse_git_url(pkg_id)?;
         // In pkg_ids, the fragment is `name@version` (NOT a git rev).
         // The actual rev comes from the `?rev=` query parameter.
-        // Fall back to the fragment only if it looks like a bare hash (no `@`).
-        let rev = if let Some(rev) = parsed.rev_query {
+        // Fall back to the fragment only if it looks like a bare hash.
+        let rev = if let Some(rev) = parsed.rev_query.filter(|rev| !rev.is_empty()) {
             rev
-        } else if !parsed.fragment.contains('@') {
+        } else if parsed.fragment.bytes().all(|c| c.is_ascii_hexdigit()) {
             // Fragment is a bare commit hash (no name@ prefix)
             parsed.fragment
         } else {
             eprintln!(
-                "warning: git dep has no ?rev= and fragment is name@version, \
+                "warning: git dep has neither ?rev= nor a commit fragment, \
                  cannot determine rev: {pkg_id}"
             );
             return None;
@@ -307,29 +332,38 @@ fn detect_stdlib_source(pkg_id: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::env_lock;
+    use std::path::PathBuf;
 
     #[test]
-    fn parse_source_crates_io() {
-        let source = parse_source(
-            Some("registry+https://github.com/rust-lang/crates.io-index"),
-            "",
-            "",
-        ).unwrap();
-        assert!(matches!(source, Some(NixSource::CratesIo)));
+    fn crates_io_source_is_exact_in_metadata_and_package_ids() {
+        for source in [
+            "registry+https://github.com/rust-lang/crates.io-index",
+            "sparse+https://index.crates.io/",
+        ] {
+            assert!(matches!(parse_source(Some(source), "", "").unwrap(), Some(NixSource::CratesIo)));
+            assert!(matches!(infer_source_from_pkg_id(&format!("{source}#crate@1.0.0")), Some(NixSource::CratesIo)));
+        }
     }
 
     #[test]
-    fn parse_source_alternative_registry() {
-        let source = parse_source(
-            Some("registry+https://dl.cloudsmith.io/public/my-org/my-repo/cargo/index.git"),
-            "",
-            "",
-        ).unwrap();
-        match source {
-            Some(NixSource::Registry { index }) => {
-                assert_eq!(index, "https://dl.cloudsmith.io/public/my-org/my-repo/cargo/index.git");
+    fn alternative_registries_stay_distinct_in_metadata_and_package_ids() {
+        for (kind, index) in [
+            ("registry", "https://example.com/index.git"),
+            ("sparse", "https://example.com/index/"),
+            ("registry", "https://github.com/rust-lang/crates.io-index-alternate"),
+            ("sparse", "https://index.crates.io/alternate/"),
+        ] {
+            let source = format!("{kind}+{index}");
+            for parsed in [
+                parse_source(Some(&source), "", "").unwrap(),
+                infer_source_from_pkg_id(&format!("{source}#crate@1.0.0")),
+            ] {
+                match parsed {
+                    Some(NixSource::Registry { index: actual }) => assert_eq!(actual, index),
+                    other => panic!("expected Registry, got {other:?}"),
+                }
             }
-            other => panic!("expected Registry, got {other:?}"),
         }
     }
 
@@ -389,7 +423,7 @@ mod tests {
 
     #[test]
     fn parse_source_unknown_type_errors() {
-        let result = parse_source(Some("sparse+https://example.com/index/"), "", "");
+        let result = parse_source(Some("future+https://example.com/index/"), "", "");
         assert!(result.is_err(), "unknown source type should return Err");
         let msg = result.unwrap_err().to_string();
         assert!(msg.contains("unknown source type in cargo metadata"), "error should mention unknown type: {msg}");
@@ -524,6 +558,94 @@ mod tests {
             detect_stdlib_source("path+file:///home/user/project#0.1.0"),
             None,
         );
+    }
+
+    fn fixture_git(repo: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .arg("-C")
+            .arg(repo)
+            .args(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"])
+            .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(args)
+            .output()
+            .expect("git must be installed");
+        assert!(output.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    fn external_git_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        let dep = repo.join("crates/dep");
+        std::fs::create_dir_all(&dep).unwrap();
+        fixture_git(&repo, &["init", "--template=", "--initial-branch=main"]);
+        std::fs::write(dep.join("Cargo.toml"), "[package]\nname = 'dep'\n").unwrap();
+        std::fs::write(repo.join("README"), "unchanged").unwrap();
+        fixture_git(&repo, &["add", "."]);
+        fixture_git(&repo, &["commit", "-m", "initial"]);
+        // Populate tracking refs without contacting a server.
+        fixture_git(&repo, &["remote", "add", "origin", "https://example.invalid/repo.git"]);
+        fixture_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        (temp, repo, dep)
+    }
+
+    fn external_source(temp: &tempfile::TempDir, dep: &Path) -> NixSource {
+        parse_source(
+            None,
+            dep.join("Cargo.toml").to_str().unwrap(),
+            temp.path().join("workspace").to_str().unwrap(),
+        ).unwrap().unwrap()
+    }
+
+    #[test]
+    fn clean_subdirectory_at_an_origin_ancestor_can_use_git() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (temp, repo, dep) = external_git_fixture();
+        fixture_git(&repo, &["commit", "--allow-empty", "-m", "newer origin commit"]);
+        fixture_git(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fixture_git(&repo, &["checkout", "--detach", "HEAD^"]);
+        std::fs::write(repo.join("README"), "modified outside the dependency").unwrap();
+
+        match external_source(&temp, &dep) {
+            NixSource::Git { url, rev, sub_dir, .. } => {
+                assert_eq!(url, "https://example.invalid/repo.git");
+                assert_eq!(rev, fixture_git(&repo, &["rev-parse", "HEAD"]));
+                assert_eq!(sub_dir.as_deref(), Some("crates/dep"));
+            }
+            other => panic!("expected Git, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dirty_out_of_tree_dependency_stays_local() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (temp, repo, dep) = external_git_fixture();
+        let manifest = dep.join("Cargo.toml");
+        let original = std::fs::read(&manifest).unwrap();
+        let assert_local = || {
+            assert!(matches!(external_source(&temp, &dep), NixSource::Local { path } if Path::new(&path) == dep.as_path()));
+        };
+
+        std::fs::write(&manifest, "# unstaged change\n").unwrap();
+        assert_local();
+        fixture_git(&repo, &["add", "crates/dep/Cargo.toml"]);
+        assert_local();
+
+        std::fs::write(&manifest, original).unwrap();
+        fixture_git(&repo, &["add", "crates/dep/Cargo.toml"]);
+        std::fs::write(dep.join("untracked.rs"), "// untracked source\n").unwrap();
+        assert_local();
+    }
+
+    #[test]
+    fn out_of_tree_head_not_on_origin_stays_local() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let (temp, repo, dep) = external_git_fixture();
+        fixture_git(&repo, &["commit", "--allow-empty", "-m", "unpublished commit"]);
+        fixture_git(&repo, &["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+        assert!(matches!(external_source(&temp, &dep), NixSource::Local { path } if Path::new(&path) == dep.as_path()));
     }
 
     // ---------------------------------------------------------------------------

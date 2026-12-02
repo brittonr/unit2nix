@@ -23,7 +23,7 @@ Found 5 crate(s) with native link requirements:
 Summary: 3 covered, 2 no-override-needed, 0 may need attention
 ```
 
-If everything is covered, you're done — no overrides needed.
+The CLI uses an embedded registry, so its report is advisory: it does not inspect your nixpkgs revision or `extraCrateOverrides`. The unit2nix built-in names and Rust-internal exceptions are shared with the Nix builder through [`lib/crate-overrides.json`](../lib/crate-overrides.json). When adding a built-in to [`lib/crate-overrides.nix`](../lib/crate-overrides.nix), add a matching note in the JSON registry; Nix checks that the names match.
 
 ## Override hierarchy
 
@@ -90,9 +90,11 @@ unit2nix ships overrides for these crates (in addition to nixpkgs' ~60):
 | `jemalloc-sys` | make for vendored jemalloc build |
 | `onig_sys` | pkg-config + oniguruma |
 | `librocksdb-sys` | cmake + rocksdb |
-| `zstd-sys` | pkg-config + zstd |
+| `zstd-sys` | pkg-config + zstd, `LIBCLANG_PATH` for bindgen |
 | `bzip2-sys` | pkg-config + bzip2 |
 | `lzma-sys` | pkg-config + xz |
+| `liblzma-sys` | pkg-config + xz |
+| `clang-sys` | `LIBCLANG_PATH` pointing to libclang |
 
 ## Common override recipes
 
@@ -133,14 +135,15 @@ extraCrateOverrides = {
 
 ## macOS-specific dependencies
 
-Some crates need Apple frameworks on macOS:
+The Darwin `stdenv` in current nixpkgs already provides the Apple SDK, including frameworks such as Security and SystemConfiguration. Crates that link those frameworks do not need individual framework packages in `buildInputs`.
+
+If a crate needs an API not present in the default SDK, use a versioned SDK on Darwin only. For example, a crate that needs the macOS 15 SDK can use:
 
 ```nix
 extraCrateOverrides = {
   my-crate = attrs: {
     buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-      pkgs.darwin.apple_sdk.frameworks.Security
-      pkgs.darwin.apple_sdk.frameworks.SystemConfiguration
+      pkgs.apple-sdk_15
     ];
   };
 };
@@ -202,7 +205,7 @@ Check the crate's `build.rs` to see what it needs, then provide via overrides.
 
 ### Build works on Linux but fails on macOS
 
-Add Apple framework dependencies conditionally (see macOS section above).
+Check whether the crate needs a newer SDK or a higher deployment target. These are separate requirements: use a versioned SDK for newer APIs and `pkgs.darwinMinVersionHook` if the crate requires a newer minimum macOS version. See the [nixpkgs Darwin troubleshooting guide](https://nixos.org/manual/nixpkgs/unstable/#sec-darwin-troubleshooting).
 
 ### "linker cc not found" or linking errors
 
@@ -269,7 +272,7 @@ checks.overrides = pkgs.runCommand "check-overrides" {
 
 ## Full working examples
 
-- [`tests/bat/build.nix`](../tests/bat/build.nix) — [bat](https://github.com/sharkdp/bat) (168 crates): only bat-specific macOS override needed
+- [`tests/bat/build.nix`](../tests/bat/build.nix) — [bat](https://github.com/sharkdp/bat) (168 crates): zero project-specific overrides
 - [`tests/nushell/build.nix`](../tests/nushell/build.nix) — [nushell](https://github.com/nushell/nushell) (519 crates, 29 members): zero overrides
 - [`tests/fd/build.nix`](../tests/fd/build.nix) — [fd](https://github.com/sharkdp/fd) (59 crates): zero overrides
 - [`tests/ripgrep/build.nix`](../tests/ripgrep/build.nix) — [ripgrep](https://github.com/BurntSushi/ripgrep) (34 crates): zero overrides (pure Rust)

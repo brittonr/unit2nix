@@ -143,6 +143,9 @@ fn override_report_json() -> Value {
 }
 
 fn sanitize_plan(plan: &Value) -> Value {
+    assert_eq!(plan["version"], 2);
+    assert!(plan.get("workspaceRoot").is_none());
+    assert!(plan["manifestHashes"]["Cargo.toml"].is_string());
     let members = object_entries(&plan["workspaceMembers"]);
 
     let roots = string_array(&plan["roots"]);
@@ -155,7 +158,6 @@ fn sanitize_plan(plan: &Value) -> Value {
         .collect::<Vec<_>>();
 
     json!({
-        "version": plan["version"],
         "target": plan["target"],
         "workspaceMembers": members,
         "roots": roots,
@@ -169,7 +171,7 @@ fn sanitize_crate(crate_info: &Value) -> Value {
         "crateName": crate_info["crateName"],
         "source": normalize_json(&crate_info["source"]),
         "features": string_array(&crate_info["features"]),
-        "hostFeatures": string_array_or_null(&crate_info["hostFeatures"]),
+        "hostFeatures": string_array_or_null(&crate_info["host"]["features"]),
         "dependencies": dep_names(&crate_info["dependencies"]),
         "buildDependencies": dep_names(&crate_info["buildDependencies"]),
         "devDependencies": dep_names(&crate_info["devDependencies"]),

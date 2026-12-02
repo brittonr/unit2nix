@@ -56,5 +56,6 @@ pub struct CargoLock {
 pub struct LockPackage {
     pub name: String,
     pub version: String,
+    pub source: Option<String>,
     pub checksum: Option<String>,
 }

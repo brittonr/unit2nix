@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/tmp/unit2nix-validate/fd",
   "roots": [
     "path+file:///tmp/unit2nix-validate/fd#fd-find@10.4.0"
   ],

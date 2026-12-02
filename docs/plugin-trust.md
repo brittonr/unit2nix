@@ -1,0 +1,9 @@
+# Native plugin: trusted projects only
+
+**Do not load the native unit2nix plugin when evaluating untrusted flakes.** `builtins.resolveUnitGraph` runs Cargo in the evaluator’s environment with its privileges, outside Nix’s build sandbox. Load the plugin only in evaluations where you trust the Nix expressions, Cargo workspace, and Cargo configuration.
+
+Cargo discovers `.cargo/config.toml` starting from its working directory and walking up through parent directories, and also reads configuration in `CARGO_HOME`. If you evaluate from inside a checkout, its Cargo configuration can apply even though the plugin passes `--manifest-path`. Cargo configuration and environment settings can select programs that Cargo runs while resolving a graph; graph-only mode does not make this safe. A pinned Cargo toolchain, a Nix store path for the workspace, and Nix’s pure evaluation mode are not sandboxes for the plugin’s subprocesses.
+
+Resolution is impure: the toolchain, Cargo configuration, `CARGO_HOME`, other environment variables, and network availability can all affect the result. The plugin does not track those inputs through Nix string context and has no resolution cache of its own. Each actual builtin call runs Cargo again, but a Nix evaluation-cache hit can reuse an earlier result without a new call. The same flake can therefore resolve differently on different machines or keep returning a cached plan after host inputs change.
+
+Prefer a **checked-in build plan** if you don’t want Cargo to run during evaluation. Where import-from-derivation (IFD) is allowed, **auto mode** runs Cargo in a Nix build derivation instead of the evaluator. That mode uses the normal Nix build isolation when sandboxing is enabled. Neither alternative makes arbitrary source code safe to build without isolation.

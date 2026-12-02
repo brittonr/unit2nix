@@ -30,12 +30,22 @@
 
 { unit2nixFlake }:
 
-{ lib, config, ... }:
+{ lib, config, self, ... }:
 
 let
   cfg = config.unit2nix;
 
   overlay = import ../nix/overlay.nix { self = unit2nixFlake; };
+
+  # Flake evaluation sees a store snapshot, but update-plan must write into
+  # the invoking checkout. Only plans inside the consumer flake have a local
+  # destination we can infer.
+  checkoutPrefix = "${self.outPath}/";
+  updatePlanPath =
+    if cfg.resolvedJson != null && lib.hasPrefix checkoutPrefix (toString cfg.resolvedJson) then
+      "./${builtins.unsafeDiscardStringContext (lib.removePrefix checkoutPrefix (toString cfg.resolvedJson))}"
+    else
+      null;
 in
 {
   options.unit2nix = {
@@ -49,7 +59,7 @@ in
     resolvedJson = lib.mkOption {
       type = lib.types.nullOr lib.types.path;
       default = null;
-      description = "Path to build-plan.json. When null, uses auto mode (IFD).";
+      description = "Path to the build plan. When null, uses auto mode (IFD). A path inside the consumer flake enables update-plan.";
     };
 
     workspaceDir = lib.mkOption {
@@ -102,16 +112,17 @@ in
     rustToolchain = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      description = "Custom Rust toolchain (e.g. from rust-overlay). Used in auto mode for nightly cargo.";
+      description = "Custom nightly Rust toolchain for plan generation and the dev shell. Auto mode also passes it to Clippy.";
     };
   };
 
   config = lib.mkIf cfg.enable {
     perSystem =
-      { pkgs, system, ... }:
+      { pkgs, ... }:
       let
         # Apply the overlay to get pkgs.unit2nix
         unit2nixPkgs = (overlay pkgs pkgs).unit2nix;
+        shellToolchain = if cfg.rustToolchain != null then cfg.rustToolchain else unit2nixPkgs.nightlyToolchain;
 
         # Build the workspace — manual mode or auto mode
         ws =
@@ -199,24 +210,36 @@ in
 
         devShells = lib.optionalAttrs cfg.devShell.enable {
           default = pkgs.mkShell {
-            nativeBuildInputs =
-              [
-                unit2nixPkgs.cli
-                pkgs.cargo
-                pkgs.rustc
-                pkgs.rust-analyzer
-              ]
-              ++ lib.optional (cfg.rustToolchain != null) cfg.rustToolchain
-              ++ cfg.devShell.extraPackages;
+            nativeBuildInputs = [
+              unit2nixPkgs.cli
+              shellToolchain
+              pkgs.rust-analyzer
+            ] ++ cfg.devShell.extraPackages;
+            env = {
+              CARGO = "${shellToolchain}/bin/cargo";
+              RUSTC = "${shellToolchain}/bin/rustc";
+            };
           };
         };
 
-        apps = lib.optionalAttrs (cfg.resolvedJson != null) {
+        apps = lib.optionalAttrs (updatePlanPath != null) {
           update-plan = {
             type = "app";
             program = toString (
               pkgs.writeShellScript "update-plan" ''
-                ${unit2nixPkgs.cli}/bin/unit2nix -o build-plan.json "$@"
+                ${lib.optionalString (cfg.rustToolchain != null) ''
+                  export CARGO=${shellToolchain}/bin/cargo
+                  export RUSTC=${shellToolchain}/bin/rustc
+                ''}
+                # Force a fresh resolve, but don't pass the flag twice if supplied by the caller.
+                force=(--force)
+                for arg in "$@"; do
+                  if [[ "$arg" == --force ]]; then
+                    force=()
+                    break
+                  fi
+                done
+                exec ${unit2nixPkgs.cli}/bin/unit2nix "''${force[@]}" --output ${lib.escapeShellArg updatePlanPath} "$@"
               ''
             );
           };

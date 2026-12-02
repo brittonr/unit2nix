@@ -1,0 +1,13 @@
+[package]
+name = "fixture-build"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+configured-helper = { path = "../configured-helper" }
+
+[build-dependencies]
+configured-helper = { path = "../configured-helper", features = ["host"] }
+
+[dev-dependencies]
+dev-driver = { path = "../dev-driver" }

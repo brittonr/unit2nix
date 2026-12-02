@@ -31,8 +31,7 @@
   # (pkgs.defaultCrateOverrides + unit2nix built-ins). Use this for project-specific
   # -sys crate overrides without repeating well-known boilerplate.
   extraCrateOverrides ? { },
-  # Skip the Cargo.lock staleness check (default: false).
-  # Set to true when src filtering strips Cargo.lock or for other edge cases.
+  # Skip the Cargo.lock and local manifest staleness checks (default: false).
   skipStalenessCheck ? false,
   # Skip the cross-compilation target check (default: false).
   # Set to true when intentionally cross-compiling with a custom
@@ -84,7 +83,13 @@ let
     else
       throw "build-from-unit-graph.nix: either resolvedJson or resolvedData must be provided";
 
+  planVersion = resolved.version or null;
+  _schemaCheck =
+    if builtins.isInt planVersion && (planVersion == 1 || planVersion == 2) then true
+    else throw "unit2nix: unsupported build plan schema version ${builtins.toJSON planVersion}; expected 1 or 2. Regenerate with a compatible unit2nix.";
+
   resolvedWorkspaceMembers = resolved.workspaceMembers or { };
+  workspaceMemberIds = lib.genAttrs (builtins.attrValues resolvedWorkspaceMembers) (_: true);
   crateInfos = resolved.crates;
   crateNameByPackageId = lib.mapAttrs (_: info: info.crateName) crateInfos;
   crateVersionByPackageId = lib.mapAttrs (_: info: info.version) crateInfos;
@@ -122,6 +127,24 @@ let
     else
       true;
 
+  # Legacy plans need not contain the manifest table. When a table exists,
+  # a missing file is stale too (it was present when generating the plan).
+  _manifestCheck =
+    skipStalenessCheck || builtins.all (
+      relative:
+      let
+        path = src + "/${relative}";
+        expected = resolved.manifestHashes.${relative};
+      in
+      if builtins.any (part: part == "" || part == "." || part == "..") (lib.splitString "/" relative) then
+        throw "unit2nix: invalid workspace-relative manifest path ${relative} in build plan."
+      else if !builtins.pathExists path then
+        throw "unit2nix: build-plan.json is out of date: missing manifest ${relative}. Regenerate it with unit2nix."
+      else if builtins.hashFile "sha256" path != expected then
+        throw "unit2nix: build-plan.json is out of date: manifest ${relative} has changed. Regenerate it with unit2nix."
+      else true
+    ) (builtins.attrNames (resolved.manifestHashes or { }));
+
   # Cross-compilation target check: warn when the build plan's target triple
   # doesn't match the pkgs host platform. This catches silent mismatches where
   # e.g. an x86_64 plan is used with aarch64 pkgs (or vice versa).
@@ -145,7 +168,7 @@ let
   _membersValidation =
     if members != null then
       let
-        invalid = builtins.filter (m: !(lib.elem m allWorkspaceMemberNames)) members;
+        invalid = builtins.filter (m: !builtins.hasAttr m resolvedWorkspaceMembers) members;
       in
       if invalid != [ ] then
         builtins.throw (
@@ -160,7 +183,7 @@ let
   filteredWorkspaceMembers =
     assert _membersValidation;
     if members != null then
-      lib.filterAttrs (name: _: lib.elem name members) resolvedWorkspaceMembers
+      lib.genAttrs members (name: resolvedWorkspaceMembers.${name})
     else
       resolvedWorkspaceMembers;
 
@@ -173,6 +196,8 @@ let
       localSourceFilter
       ;
   };
+
+  crateSources = lib.mapAttrs (_: fetchSource) crateInfos;
 
   # Stdlib crate detection for build-std support.
   # When a build plan contains stdlib crates (core, alloc, compiler_builtins),
@@ -200,6 +225,14 @@ let
       # Default: nixpkgs → unit2nix built-ins → user extras
       pkgs.defaultCrateOverrides // crateOverridesLib.overrides // extraCrateOverrides;
 
+  crateBuilder = cratePkgs:
+    (buildRustCrateForPkgs cratePkgs).override { defaultCrateOverrides = mergedOverrides; };
+
+  productionCrateInfos = lib.filterAttrs (_: info: !(info.testOnly or false)) crateInfos;
+  buildableFor = isHost: infos:
+    if isHost && hasStdlibCrates then lib.filterAttrs (pid: _: !isStdlibCrate pid) infos
+    else infos;
+
   # Build the recursive crate set for a given pkgs instance.
   #
   # isHost: when true, this is the host (build-platform) crate set used for
@@ -208,32 +241,21 @@ let
   mkBuiltByPackageIdByPkgs =
     {
       isHost ? false,
+      isTest ? false,
     }:
     cratePkgs:
     let
-      buildRustCrate =
-        let
-          base = buildRustCrateForPkgs cratePkgs;
-        in
-        base.override { defaultCrateOverrides = mergedOverrides; };
-
-      # On the host path, exclude stdlib crates entirely. They're never
-      # needed — the host compiler has them in its sysroot. Including them
-      # would cause "duplicate lang item" errors.
-      buildableCrates =
-        if isHost && hasStdlibCrates then
-          lib.filterAttrs (pid: _: !isStdlibCrate pid) crateInfos
-        else
-          crateInfos;
+      buildRustCrate = crateBuilder cratePkgs;
+      buildableCrates = buildableFor isHost (if isTest then crateInfos else productionCrateInfos);
 
       self = {
         # Each crate keyed by its full package ID
         crates = lib.mapAttrs (
-          packageId: _: buildCrate { inherit isHost; } self cratePkgs buildRustCrate packageId { }
+          packageId: _: buildCrate { inherit isHost isTest; } self buildRustCrate packageId { }
         ) buildableCrates;
 
         # For proc-macro / build-dep host platform builds
-        build = mkBuiltByPackageIdByPkgs { isHost = true; } cratePkgs.buildPackages;
+        build = mkBuiltByPackageIdByPkgs { inherit isTest; isHost = true; } cratePkgs.buildPackages;
       };
     in
     self;
@@ -247,19 +269,22 @@ let
   # mkBuiltByPackageIdByPkgs. On the host path, stdlib crate deps are
   # filtered out — the host rustc provides core/alloc via its sysroot.
   buildCrate =
-    hostCtx: self: cratePkgs: buildRustCrate: packageId:
+    hostCtx: self: buildRustCrate: packageId:
     {
       includeDevDeps ? false,
     }:
     let
       isHost = hostCtx.isHost or false;
       crateInfo = crateInfos.${packageId};
+      isTest = hostCtx.isTest or false;
+      contextInfo = if isTest then crateInfo.test or crateInfo else crateInfo;
+      config = if isHost then contextInfo.host or contextInfo else contextInfo;
 
       # Resolve a normal dependency to its derivation.
       # Proc-macro deps must be built for the build platform (they run at compile time).
       depDrv =
         dep:
-        if crateProcMacroByPackageId.${dep.packageId} then
+        if (dep.host or false) || crateProcMacroByPackageId.${dep.packageId} then
           self.build.crates.${dep.packageId}
         else
           self.crates.${dep.packageId};
@@ -270,9 +295,9 @@ let
 
       normalDeps =
         if isHost && hasStdlibCrates then
-          builtins.filter (dep: !isStdlibCrate dep.packageId) (crateInfo.dependencies or [ ])
+          builtins.filter (dep: !isStdlibCrate dep.packageId) (config.dependencies or [ ])
         else
-          crateInfo.dependencies or [ ];
+          config.dependencies or [ ];
       devDeps =
         if includeDevDeps then
           if isHost && hasStdlibCrates then
@@ -283,10 +308,11 @@ let
           [ ];
 
       dependencies = map depDrv (normalDeps ++ devDeps);
-      buildDependencies = map buildDepDrv (crateInfo.buildDependencies or [ ]);
+      configuredBuildDeps = config.buildDependencies or [ ];
+      buildDependencies = map buildDepDrv configuredBuildDeps;
 
       # Compute crate renames: when externCrateName differs from the dep's crateName
-      allDeps = normalDeps ++ devDeps ++ (crateInfo.buildDependencies or [ ]);
+      allDeps = normalDeps ++ devDeps ++ configuredBuildDeps;
       renamedDeps = builtins.filter (
         dep: dep.externCrateName != crateExternNameByPackageId.${dep.packageId}
       ) allDeps;
@@ -301,7 +327,7 @@ let
         in
         lib.mapAttrs (_name: builtins.map versionAndRename) grouped;
 
-      crateSrc = fetchSource crateInfo;
+      crateSrc = crateSources.${packageId};
 
       # Pass a field through to buildRustCrate only when it's non-null.
       optionalField =
@@ -310,10 +336,10 @@ let
           ${field} = crateInfo.${field};
         };
 
-      # For cross builds, host and target can have different features.
-      # When isHost, prefer hostFeatures (if present) over target features.
+      # v1 supported a host feature override but not host-specific edges.
       features =
-        if isHost then crateInfo.hostFeatures or crateInfo.features or [ ] else crateInfo.features or [ ];
+        if isHost && planVersion == 1 then crateInfo.hostFeatures or crateInfo.features or [ ]
+        else config.features or [ ];
 
       # Warn about -sys crates with `links` that have no override configured.
       linksValue = crateInfo.links or null;
@@ -351,7 +377,7 @@ let
           features
           ;
         procMacro = crateInfo.procMacro or false;
-        crateBin = crateInfo.crateBin or [ ];
+        crateBin = config.crateBin or [ ];
       }
       # When test targets have requiredFeatures, inject a preBuild hook
       # that removes test files whose features aren't satisfied. This runs
@@ -363,12 +389,14 @@ let
           excludeSnippets = map (
             t:
             let
-              haveAll = lib.intersectLists t.requiredFeatures features == t.requiredFeatures;
+              haveAll = builtins.all (feature: lib.elem feature features) t.requiredFeatures;
+              path = lib.escapeShellArg t.path;
+              message = lib.escapeShellArg "Excluding test ${t.name}: missing required features ${builtins.toJSON t.requiredFeatures}";
             in
             lib.optionalString (!haveAll) ''
-              if [ -f "${t.path}" ]; then
-                echo "Excluding test ${t.name}: missing required features ${builtins.toJSON t.requiredFeatures}"
-                rm -f "${t.path}"
+              if [ -f ${path} ]; then
+                printf '%s\n' ${message}
+                rm -f -- ${path}
               fi
             ''
           ) testsWithReqFeatures;
@@ -397,7 +425,7 @@ let
         CARGO_CFG_TARGET_FEATURE = "";
       }
       // optionalField "sha256"
-      // optionalField "build"
+      // lib.optionalAttrs ((config.build or null) != null) { inherit (config) build; }
       // optionalField "libPath"
       // optionalField "libName"
       // optionalField "links"
@@ -413,65 +441,23 @@ let
 
   builtCrates = mkBuiltByPackageIdByPkgs { } pkgs;
 
-  # --- Test support (dev dependencies) ---
-  #
-  # When the build plan includes devDependencies (generated with --include-dev),
-  # the .test output builds workspace members with dev deps included. Non-workspace
-  # crates reuse the normal build (same store paths).
-  hasDevDeps = builtins.any (pid: (crateInfos.${pid}.devDependencies or [ ]) != [ ]) (
-    lib.attrValues resolvedWorkspaceMembers
-  );
+  # Resolve every test dependency through the test graph but never attach
+  # a member's dev edges to its dependency variant: A(dev) -> B -> A(normal)
+  # is valid Cargo and must not form a derivation cycle.
+  testCrates = mkBuiltByPackageIdByPkgs { isTest = true; } pkgs;
 
-  # Build a test graph for a SINGLE workspace member.
-  #
-  # Only `targetPackageId` gets its devDependencies included. All other crates
-  # (including other workspace members) use normal builds. This avoids infinite
-  # recursion when dev-dep chains form cycles with regular deps:
-  #   e.g. aspen-dag [dev-dep] → aspen-testing-patchbay → aspen-cluster → aspen-dag
-  #
-  # `cargo test -p foo` works the same way: only foo gets dev-deps, transitive
-  # deps are compiled normally.
-  mkTestGraphForCrate =
-    {
-      isHost ? false,
-    }:
-    cratePkgs: targetPackageId:
+  publicUsesHost = packageId: planVersion == 2 && crateProcMacroByPackageId.${packageId};
+  publicBuild = graph: packageId:
+    (if publicUsesHost packageId then graph.build else graph).crates.${packageId};
+
+  testBuildForPackageId = packageId:
     let
-      normalBuilt = mkBuiltByPackageIdByPkgs { inherit isHost; } cratePkgs;
-
-      buildRustCrate =
-        let
-          base = buildRustCrateForPkgs cratePkgs;
-        in
-        base.override { defaultCrateOverrides = mergedOverrides; };
-
-      buildableCrates =
-        if isHost && hasStdlibCrates then
-          lib.filterAttrs (pid: _: !isStdlibCrate pid) crateInfos
-        else
-          crateInfos;
-
-      self = {
-        crates = lib.mapAttrs (
-          packageId: _:
-          if packageId == targetPackageId then
-            # Only the target crate gets dev-deps
-            buildCrate { inherit isHost; } self cratePkgs buildRustCrate packageId { includeDevDeps = true; }
-          else
-            # All other crates use normal builds (no dev-deps)
-            normalBuilt.crates.${packageId}
-        ) buildableCrates;
-        build = mkTestGraphForCrate { isHost = true; } cratePkgs.buildPackages targetPackageId;
-      };
+      isHost = publicUsesHost packageId;
+      cratePkgs = if isHost then pkgs.buildPackages else pkgs;
+      dependencyGraph = if isHost then testCrates.build else testCrates;
     in
-    self;
-
-  # Public test attrs use a per-member graph so one workspace member's
-  # dev-dependency cycle cannot force unrelated members into the same fixpoint.
-  testGraphForPackageId =
-    packageId: if hasDevDeps then mkTestGraphForCrate { } pkgs packageId else builtCrates;
-
-  testBuildForPackageId = packageId: (testGraphForPackageId packageId).crates.${packageId};
+    buildCrate { inherit isHost; isTest = true; } dependencyGraph (crateBuilder cratePkgs)
+      packageId { includeDevDeps = true; };
 
   # --- Clippy support ---
   #
@@ -514,29 +500,18 @@ let
     let
       normalBuilt = mkBuiltByPackageIdByPkgs { inherit isHost; } cratePkgs;
 
-      # Normal buildRustCrate for dependencies (fully cached)
-      normalBuildRustCrate =
-        let
-          base = buildRustCrateForPkgs cratePkgs;
-        in
-        base.override { defaultCrateOverrides = mergedOverrides; };
+      normalBuildRustCrate = crateBuilder cratePkgs;
 
       # Clippy buildRustCrate: use clippy-driver as the compiler
       clippyBuildRustCrate = args: (normalBuildRustCrate args).override { rust = clippyRustcWrapper; };
 
-      workspaceMemberIds = lib.attrValues resolvedWorkspaceMembers;
-
-      buildableCrates =
-        if isHost && hasStdlibCrates then
-          lib.filterAttrs (pid: _: !isStdlibCrate pid) crateInfos
-        else
-          crateInfos;
+      buildableCrates = buildableFor isHost productionCrateInfos;
 
       self = {
         crates = lib.mapAttrs (
           packageId: _:
-          if lib.elem packageId workspaceMemberIds then
-            buildCrate { inherit isHost; } self cratePkgs clippyBuildRustCrate packageId { }
+          if builtins.hasAttr packageId workspaceMemberIds then
+            buildCrate { inherit isHost; } self clippyBuildRustCrate packageId { }
           else
             normalBuilt.crates.${packageId}
         ) buildableCrates;
@@ -550,7 +525,9 @@ let
   clippyCrates = mkClippyBuiltByPkgs { } pkgs;
 
 in
+assert _schemaCheck;
 assert _stalenessCheck;
+assert _manifestCheck;
 assert _targetCheck;
 {
   # Workspace members keyed by crate name → { packageId, build }.
@@ -561,7 +538,7 @@ assert _targetCheck;
   # filtering only affects what's exposed in the output attrset.
   workspaceMembers = lib.mapAttrs (_name: packageId: {
     inherit packageId;
-    build = builtCrates.crates.${packageId};
+    build = publicBuild builtCrates packageId;
   }) filteredWorkspaceMembers;
 
   # Convenience accessor for single-crate projects. For multi-root workspaces
@@ -575,7 +552,7 @@ assert _targetCheck;
     if rootId != null then
       {
         packageId = rootId;
-        build = builtCrates.crates.${rootId};
+        build = publicBuild builtCrates rootId;
       }
     else
       null;
@@ -583,14 +560,11 @@ assert _targetCheck;
   allWorkspaceMembers = pkgs.symlinkJoin {
     name = "all-workspace-members";
     paths = lib.mapAttrsToList (
-      _name: packageId: builtCrates.crates.${packageId}
+      _name: publicBuild builtCrates
     ) filteredWorkspaceMembers;
   };
 
-  # Test: workspace members built from per-member test graphs.
-  # Only the selected workspace member gets dev-dependencies; all other crates
-  # in its closure resolve through normal builds. This keeps public test attrs
-  # cycle-safe for workspaces whose dev-deps close a cycle through normal deps.
+  # Tests use Cargo's test configuration throughout their dependency closure.
   test = {
     workspaceMembers = lib.mapAttrs (_name: packageId: {
       inherit packageId;
@@ -612,16 +586,23 @@ assert _targetCheck;
       _name: packageId:
       let
         testBinDrv = (testBuildForPackageId packageId).override { buildTests = true; };
-        crateName = resolved.crates.${packageId}.crateName;
+        crateName = crateInfos.${packageId}.crateName;
+        crateSrc = crateSources.${packageId};
       in
       pkgs.runCommand "test-${crateName}" { } ''
-        if [ -d "${testBinDrv}/tests" ]; then
-          for t in "${testBinDrv}"/tests/*; do
-            if [ -x "$t" ]; then
-              echo "Running test: $(basename $t)"
-              "$t"
-            fi
-          done
+        export CARGO_MANIFEST_DIR=${lib.escapeShellArg "${crateSrc}"}
+        cd -- "$CARGO_MANIFEST_DIR"
+        ran_test=0
+        for t in "${testBinDrv}"/tests/*; do
+          if [ -f "$t" ] && [ -x "$t" ]; then
+            printf 'Running test: %s\n' "$(basename -- "$t")"
+            "$t" || exit $?
+            ran_test=1
+          fi
+        done
+        if [ "$ran_test" = 0 ]; then
+          echo 'unit2nix: no executable test binaries found; generate the plan with --include-dev and enable the required test features.' >&2
+          exit 1
         fi
         touch "$out"
       ''
@@ -634,13 +615,13 @@ assert _targetCheck;
   clippy = {
     workspaceMembers = lib.mapAttrs (_name: packageId: {
       inherit packageId;
-      build = clippyCrates.crates.${packageId};
+      build = publicBuild clippyCrates packageId;
     }) filteredWorkspaceMembers;
 
     allWorkspaceMembers = pkgs.symlinkJoin {
       name = "all-workspace-members-clippy";
       paths = lib.mapAttrsToList (
-        _name: packageId: clippyCrates.crates.${packageId}
+        _name: publicBuild clippyCrates
       ) filteredWorkspaceMembers;
     };
   };

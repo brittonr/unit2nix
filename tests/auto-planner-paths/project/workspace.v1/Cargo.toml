@@ -1,0 +1,12 @@
+[package]
+name = "planner-app"
+version = "0.1.0"
+edition = "2021"
+description = "Uses ../sibling.v1/nested"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+linked-dep = { path = "../sibling.v1/nested" }
+neighbor-dep = { path = "../sibling.v10" }

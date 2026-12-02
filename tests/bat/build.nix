@@ -24,19 +24,12 @@ let
   # bat needs no explicit overrides:
   #   - libgit2-sys, libz-sys: covered by nixpkgs defaultCrateOverrides
   #   - onig_sys: covered by unit2nix built-in overrides
+  #   - macOS frameworks: provided by the Darwin stdenv SDK
   ws = buildFromUnitGraph {
     inherit pkgs;
     src = batSrc;
     resolvedJson = ./build-plan.json;
     skipStalenessCheck = true;
-    extraCrateOverrides = {
-      # bat's own build script processes syntax/theme assets from the source tree.
-      bat = attrs: {
-        buildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
-          pkgs.darwin.apple_sdk.frameworks.Security
-        ];
-      };
-    };
   };
 in
 ws.workspaceMembers."bat".build

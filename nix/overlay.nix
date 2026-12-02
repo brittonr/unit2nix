@@ -16,13 +16,22 @@
 
 { self }:
 
-final: prev: {
+final: _prev:
+let
+  # Only plan generation needs nightly; workspace builds still default to nixpkgs.
+  rustBin = self.inputs.rust-overlay.lib.mkRustBin { } final;
+  nightlyToolchain = rustBin.nightly."2026-04-18".minimal;
+
+  # The CLI defaults to the pinned nightly Cargo and rustc.
+  cli = final.callPackage ./package.nix {
+    inherit nightlyToolchain;
+    src = ../.;
+    cargoLockFile = ../Cargo.lock;
+  };
+in
+{
   unit2nix = {
-    # The CLI tool (wrapped with cargo, rustc, nix-prefetch-git on PATH)
-    cli = final.callPackage ./package.nix {
-      src = self;
-      cargoLockFile = self + "/Cargo.lock";
-    };
+    inherit cli nightlyToolchain;
 
     # Build a workspace from a pre-resolved build plan JSON.
     # pkgs defaults to `final` — callers don't need to pass it.
@@ -36,7 +45,7 @@ final: prev: {
       args:
       import ../lib/auto.nix ({
         pkgs = final;
-        unit2nix = final.unit2nix.cli;
+        unit2nix = cli;
       } // args);
 
     # Built-in crate overrides (ring, tikv-jemalloc-sys, etc.)

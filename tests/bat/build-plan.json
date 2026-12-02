@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "workspaceRoot": "/tmp/bat-validation",
   "roots": [
     "path+file:///tmp/bat-validation#bat@0.26.1",
     "path+file:///tmp/bat-validation#bat@0.26.1"

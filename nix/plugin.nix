@@ -3,8 +3,9 @@
   stdenv,
   nixComponents,
   rustPlatform,
-  cargo,
-  rustc,
+  nightlyToolchain,
+  git,
+  writeShellScript,
   pkg-config,
   cmake,
   boost,
@@ -12,7 +13,14 @@
 }:
 
 let
-  # Build the Rust static library with baked-in cargo + rustc paths
+  # The evaluator's PATH may contain a stable compiler or none at all.
+  # Pair nightly Cargo with its matching rustc without changing Nix's environment.
+  cargoForPlugin = writeShellScript "unit2nix-plugin-cargo" ''
+    export RUSTC=${nightlyToolchain}/bin/rustc
+    exec ${nightlyToolchain}/bin/cargo "$@"
+  '';
+
+  # Build the Rust static library with a baked-in runtime Cargo path.
   rustLib = rustPlatform.buildRustPackage {
     pname = "unit2nix-plugin-core";
     version = "0.1.0";
@@ -29,11 +37,11 @@ let
         && baseName != "plugin";
     };
     cargoLock.lockFile = ../Cargo.lock;
-    
-    # Bake in cargo path so the plugin can shell out at eval time
-    UNIT2NIX_CARGO_PATH = lib.getExe cargo;
-    
-    # Only build the static library with FFI symbols, not the binaries
+    nativeCheckInputs = [ git ];
+
+    UNIT2NIX_CARGO_PATH = cargoForPlugin;
+
+    # Only build the static library with FFI symbols, not the binaries.
     buildPhase = ''
       runHook preBuild
       cargo build --release --lib --features ffi
