@@ -15,7 +15,7 @@
 #     };
 #   in ws.workspaceMembers.my-crate.build
 
-{
+args@{
   pkgs,
   lib ? pkgs.lib,
   # The unit2nix Nix package with its default Cargo and rustc.
@@ -81,6 +81,8 @@
   externalSources ? {},
   # Optional extra filter for local crate sources forwarded to buildFromUnitGraph.
   localSourceFilter ? null,
+  # Experimental: expose only allWorkspaceMembers, with no plan IFD.
+  dynamic ? false,
   # Internal planner-only entry for consumers that do not use IFD.
   planOnly ? false,
 }:
@@ -296,7 +298,14 @@ let
     ''}
   '';
 in
-if planOnly then generatedPlan else import ./build-from-unit-graph.nix {
+if dynamic then
+  assert !planOnly || throw "unit2nix: dynamic and planOnly are mutually exclusive";
+  assert !(args ? buildRustCrateForPkgs) && defaultCrateOverrides == null && extraCrateOverrides == {}
+    && localSourceFilter == null && externalSources == {} && rustSrcPath == null
+    && buildStd == null && !includeDev && !workspace && clippyArgs == []
+    || throw "unit2nix: dynamic mode supports native aggregate builds without test, clippy, or custom source/builder overrides";
+  import ./dynamic-auto.nix { inherit pkgs workspaceSrc members generatedPlan; }
+else if planOnly then generatedPlan else import ./build-from-unit-graph.nix {
   inherit pkgs lib buildRustCrateForPkgs defaultCrateOverrides extraCrateOverrides
     clippyArgs members rustToolchain rustSrcPath localSourceFilter;
   src = workspaceSrc;
