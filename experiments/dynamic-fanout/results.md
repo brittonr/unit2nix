@@ -67,3 +67,42 @@ generated derivations and their realization mappings.
 
 Raw timing and cache evidence is under `/var/tmp/unit2nix-shared.qFVii3` on
 the measurement host.
+
+## Direct derivation control
+
+The control built the four pre-instantiated app `.drv^out` installables
+from the same snapshot. The comparison used the `shared` installable,
+with IFD disabled on both routes. Each run used a fresh private store, no
+substitution or remote builders, eight jobs, two cores per job, and CPU
+affinity restricted to logical CPUs 8–15 and 24–31 on one CCD. The order
+was direct, shared, shared, direct, all sequential on the same host.
+
+Both seeds had the same non-derivation paths and no measured outputs.
+Importing the direct `.drv` closure brought in 243 additional non-`.drv`
+paths; those paths were also copied into the shared seeds. Only the
+direct seed had the 1,854 extra `.drv` paths. Preparation was untimed:
+this is a control for compilation and graph delivery, not an end-user
+estimate for obtaining and importing the derivations.
+
+| Trial order | First crate (s) | First to last crate (s) | Runnable outputs (s) |
+|---|---:|---:|---:|
+| Direct 1 | 0.720 | 95.946 | 96.790 |
+| Shared 1 | 21.302 | 97.111 | 118.799 |
+| Shared 2 | 30.597 | 97.951 | 128.873 |
+| Direct 2 | 0.530 | 95.421 | 96.038 |
+
+All four app `.drv` files and all 263 Rust `.drv` files matched the
+reference bytes in every run. The four independently built app NAR hashes
+matched across all runs; the wrappers contain the binaries, not symlinks to
+them. Median same-crate wall time was 1.04× and 1.09× direct in the two
+pairs, with mean build concurrency between 6.16 and 6.48. Process CPU and
+host I/O counters are retained with the traces, not attributed per crate.
+
+The large post-start gap in the unpinned run did not reproduce here. The
+shared route lost 22–33 s end to end, almost all before the first crate;
+the shared producer itself took 15.2–21.0 s. Profile recursive evaluation
+and store registration separately before changing compilation or graph
+semantics. These trials do not isolate which changed host or seed condition
+accounts for the earlier gap.
+
+Raw evidence: `/var/tmp/unit2nix-direct.6O5coG` on the measurement host.
