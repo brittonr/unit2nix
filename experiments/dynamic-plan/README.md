@@ -39,3 +39,6 @@ that querying missing paths for dynamic outputs is not implemented; don't
 assume the same substitution or scheduling behavior as ordinary derivations.
 The Cargo configured-context replay in `tests/configured-context` is a separate
 oracle, not a result inferred from the two Nix routes sharing a planner.
+
+See [the experiment results](results.md) for raw timings, failure controls,
+and the conditions for reconsidering adoption.
