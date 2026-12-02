@@ -11,6 +11,7 @@
 {
   pkgs ? import <nixpkgs> { },
   unit2nix,
+  nightlyToolchain,
 }:
 let
   lib = pkgs.lib;
@@ -18,6 +19,7 @@ let
   buildFromUnitGraph = import ../../lib/build-from-unit-graph.nix;
 
   crossPkgs = pkgs.pkgsCross.aarch64-multiplatform;
+  toolchain = nightlyToolchain.override { targets = [ "aarch64-unknown-linux-gnu" ]; };
 
   sampleSrc = ../../sample_workspace;
 
@@ -47,6 +49,7 @@ let
   # Build the sample workspace for aarch64 using the cross build plan.
   ws = buildFromUnitGraph {
     pkgs = crossPkgs;
+    buildRustCrateForPkgs = p: p.buildRustCrate.override { rustc = toolchain; cargo = toolchain; };
     src = sampleSrc;
     resolvedJson = crossPlan;
     skipStalenessCheck = true;

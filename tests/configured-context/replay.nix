@@ -25,6 +25,7 @@ let
   resolvedData = builtins.fromJSON (builtins.readFile plan);
   wsFor = data: import ../../lib/build-from-unit-graph.nix {
     inherit pkgs src;
+    buildRustCrateForPkgs = p: p.buildRustCrate.override { rustc = toolchain; cargo = toolchain; };
     resolvedData = data;
   };
   ws = wsFor resolvedData;

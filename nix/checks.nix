@@ -133,6 +133,7 @@
   # Cross-compilation: x86_64 → aarch64 via pkgsCross
   validate-cross-aarch64 = import ../tests/cross/build.nix {
     inherit pkgs unit2nix;
+    inherit (self.packages.${system}) nightlyToolchain;
   };
 }
 // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
