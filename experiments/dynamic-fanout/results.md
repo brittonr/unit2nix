@@ -347,3 +347,41 @@ sampled jobs, total measured time including one prefetch was 6.516 s
 versus 9.614 s for two unprefetched jobs. This excludes distributing the
 seed and does not establish a general break-even point. Raw evidence:
 `/var/tmp/unit2nix-worker.in_xdi89`.
+
+### Head-to-head `sample-bin` pilot
+
+Same sample source, byte-identical Cargo.lock, native x86_64 Linux,
+release/default-feature builds, nixpkgs `b86751bc4085f48661017fa226dee99fab6c651b`,
+and Rust 1.94.0 for compilation. crate2nix 0.15.0 regenerated its Nix
+plan: the repository's older fixture used quote 1.0.44 rather than
+1.0.45. cargo2nix 0.12.0 was pinned at
+`a709c74619e1a2b68ed12bb398e12fbe29d69657`, generated with `--locked`, and
+used the common nixpkgs cargo and rustc via an explicit toolchain.
+The static unit2nix route used the checked-in plan; the dynamic route
+used `shared` with one workspace. Preparation of checked-in/generated
+plans and caches was outside the build timings; dynamic cold includes
+its in-build plan generation. Cargo2nix's unlocked default would
+update the fixture lockfile and was excluded.
+
+| Route | Cold runnable (s) | Signed file-cache only (s) | Published bytes |
+|---|---:|---:|---:|
+| unit2nix, checked-in plan | 30.044 | 1.543 | 10,315,483 |
+| crate2nix | 62.541 | 1.591 | 10,315,399 |
+| cargo2nix | 20.349 | 2.374 | 10,315,251 |
+| unit2nix, shared dynamic | 31.177 | 1.986 | 19,078,165 |
+
+The four cold trials and four cache-only trials each used fresh copies of
+one common non-crate seed. Each cold trial built 15 crates. Cache-only
+trials enforced signatures with local and remote builders disabled;
+each matched its own cold output path, binary bytes, and runtime-closure
+NAR hashes. The dynamic cache includes plans, signed traces, and the
+top-level crate output; the three static caches publish runtime closures.
+All four binaries printed identical smoke-test output. The two unit2nix
+routes produced identical binary bytes; the other tools did not.
+
+An additional dynamic run prefetched the signed producer in 4.967 s,
+then realized the exact final output in 2.544 s with builders disabled.
+One sample per route (with different build implementations and no order
+rotation) is a functional pilot, not a ranking. It does not measure
+isolated generation, time to first crate, or ripgrep. Raw evidence:
+`/var/tmp/unit2nix-compare.uvD4WM`.
