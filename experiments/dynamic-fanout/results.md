@@ -421,3 +421,44 @@ finished fastest in both cold runs; the dynamic route was slowest in both
 cold runs and the single cache-only pass. This single-workspace result
 does not test the multi-workspace prefetch optimization. Raw evidence:
 `/var/tmp/unit2nix-rg.PHhSme`.
+
+### Two-workspace signed-cache prefetch comparison
+
+Compared one aggregate containing `sample-bin` and ripgrep, with the
+same sources, lockfiles, toolchains and comparator plans as the previous
+two pilots. The generated-plan routes used a conventional input-addressed
+aggregate; dynamic used the existing `shared` route with `count = 2`.
+The static caches held the aggregate runtime closure; the dynamic cache
+also held the graph, signed traces, plans, and two top-level crate outputs.
+For worker preparation the static routes instantiated their aggregate
+`.drvPath` without building, and dynamic fetched the signed producer by
+installable. No prepared store contained compiled crates or app outputs.
+Each job cloned the same base or the route's prepared seed; each used a
+fresh loopback HTTP endpoint, enforced signatures, and disabled IFD and
+all builders. Timings exclude store cloning, cache publication and seed
+distribution. Route order and prepared/unprepared order were reversed in
+the second round.
+
+| Route | One-time preparation (s) | Unprepared jobs (s) | Prepared jobs (s) | Requests per job, unprepared → prepared |
+|---|---:|---:|---:|---:|
+| unit2nix, pre-generated plans | 1.767 | 13.100, 1.617 | 1.818, 1.919 | 3 → 3 |
+| crate2nix | 2.878 | 5.375, 1.417 | 3.887, 0.966 | 3 → 3 |
+| cargo2nix | 4.083 | 6.945, 3.975 | 1.567, 1.567 | 3 → 3 |
+| unit2nix, shared dynamic | 5.272 | 2.673, 2.821 | 2.509, 1.266 | 128 → 20 |
+
+Dynamic prefetch served 260,440 compressed bytes and 53 unique NARs in
+109 HTTP requests. Per-job dynamic compressed payload fell from 1,837,628
+to 1,577,188 bytes (57 to 4 unique NARs); static routes were unchanged at
+one NAR and 1.43–1.56 MB. The static aggregate copies both binaries into
+one output, while the unchanged dynamic aggregate links to separate
+application outputs. This compares their delivery shapes; it does not
+isolate file layout from graph format. Each of 16 jobs matched its own
+reference aggregate path, runtime-closure NAR hashes, and both binary
+SHA-256s with zero builds. Both unit2nix routes also matched each other
+at the executable-byte level.
+
+Prefetch removed 84% of dynamic per-job requests but did not beat the
+static routes on request count. Including one-time preparation, the two
+dynamic jobs took 9.047 s versus 5.494 s without preparation. The timing
+variation, with two observations per condition, does not support a
+cross-tool latency ranking. Raw evidence: `/var/tmp/unit2nix-batch.CRfNTs`.
