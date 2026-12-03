@@ -41,3 +41,35 @@ Alternate order across repeats. Use `--mode eval` on a separate seed copy to mea
 Check correctness separately: compare each separate producer's emitted `.drv` and the matching reference of the shared producer's emitted aggregate (`nix-store -q --references`) to `ifdGraphs.<app>.drvPath`. Compare bytes and smoke-test all four binaries in all three outputs. Keep raw `command.json`, `events.jsonl`, `result.json`, source identities, and route output paths with each sample.
 
 Run `bash experiments/dynamic-fanout/cache-control.sh` for a conventional input-addressed positive control. It tests known-path transfer and installable substitution in separate fresh stores with no builders, using only a local file cache.
+
+## Repeatable rebuild comparison
+
+From the repository root, run the two-workspace no-op and one-line edit
+benchmark against unit2nix (static and shared dynamic), crate2nix, and
+cargo2nix:
+
+```bash
+work=$(mktemp -d)
+python3 experiments/rebuild-comparison/run.py "$work/results"
+```
+
+Requires x86_64 Linux, Nix 2.36.0 with `nix-command`, `flakes`,
+`ca-derivations`, `dynamic-derivations`, and `recursive-nix`, Python 3.9+,
+Git, tar, network access for setup, and space for independent Nix stores.
+Use a new evidence directory outside the checkout. The runner freezes
+the current Git commit, obtains ripgrep and the pinned generators, checks
+the lockfiles, and warms each route in its own store. Setup is not timed.
+Timed trials disable substitution, remote builders, and IFD. CPU affinity
+is inherited from the caller; use `taskset` if CPU placement matters.
+
+Defaults are three no-op and two edited runs per route, eight jobs and
+two cores per job. Use `--noop-runs 1 --edit-runs 1` for a smoke run.
+The runner retains setup logs, path manifests, original and edited
+output identities, and per-trial raw Nix events. It rejects builds in
+no-op trials and any ripgrep rebuild or binary change in edited trials.
+Reports are written to `measure-*/summary.txt` and `measure-*/results.json`
+under the evidence directory. To rerun the timed trials without repeating
+setup, run `python3 experiments/rebuild-comparison/measure.py "$work/results"`
+with the same job and core settings. This creates a new evidence subdirectory
+and leaves the original warm stores unchanged.
+See [results.md](results.md) for the original comparison.
