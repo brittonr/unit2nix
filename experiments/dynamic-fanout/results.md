@@ -290,3 +290,34 @@ of sample-bin, ripgrep, fd-find, and bat. Their individual omissions show
 that none can be dropped from this candidate with this seed. This does not
 establish a globally minimum closure or a reliable startup-time win. Raw
 evidence: `/var/tmp/unit2nix-reduced.akvjt1hn`.
+
+### Transport compression
+
+Re-encoded the same reduced cache from xz to zstd at levels 3 and 15.
+For every payload, verified the original uncompressed NAR size and hash,
+then verified that decompression after transcoding returned exactly the
+same bytes. Only `.narinfo` encoding fields (`URL`, `Compression`,
+`FileHash`, `FileSize`) changed; all path signatures and signed build
+traces were retained. Cache-only trials used fresh matched stores, fresh
+loopback HTTP endpoints, signature enforcement, and no builders or IFD.
+Codec order was xz, zstd 3, zstd 15, zstd 15, zstd 3, xz.
+
+| Encoding | Publication bytes | Unique compressed NAR bytes fetched | Cache-only seconds |
+|---|---:|---:|---:|
+| Original xz | 32,708,539 | 7,098,996 | 13.451, 16.094 |
+| zstd 3 | 41,548,910 | 8,714,372 | 7.800, 40.393 |
+| zstd 15 | 38,121,982 | 8,109,157 | 12.365, 13.076 |
+
+Every trial fetched the same 280 distinct NAR objects, returned the same
+aggregate path, and matched all 267 app and crate `.drv` files and all
+four app NAR hashes. Neither alternative demonstrated a reliable latency
+win with two samples. Keep xz where publication and transfer size matter:
+zstd increased transferred bytes by 14–23%. Raw evidence:
+`/var/tmp/unit2nix-codecs.odg6m1cw`.
+
+The four top-level binary NARs account for about 80% of unique xz payload
+bytes, and the app copies already share their payload URLs. A separate
+startup optimization is to prefetch the signed generated graph into a
+reusable worker seed, then fetch app outputs on demand. Measure the
+one-time seed cost and subsequent per-worker requests separately; don't
+change the app wrappers if exact NAR identity is required.
