@@ -321,3 +321,29 @@ startup optimization is to prefetch the signed generated graph into a
 reusable worker seed, then fetch app outputs on demand. Measure the
 one-time seed cost and subsequent per-worker requests separately; don't
 change the app wrappers if exact NAR identity is required.
+
+### Reusable signed graph seed
+
+Prefetched `sharedProducer` by installable from the reduced signed xz
+cache into one fresh copy of the original seed. IFD and all builders
+were disabled. The prefetch added 3,514 registered paths (including
+derivations instantiated by evaluation), but no compiled crate or app
+outputs. Two jobs cloned that prepared store; two control jobs cloned
+the original seed. All ran the unchanged `shared` installable against
+fresh loopback cache endpoints with signature enforcement, in the order
+control, prefetched, prefetched, control. Timings exclude store cloning.
+
+| Step | Elapsed (s) | HTTP requests | Unique NAR payloads | Compressed NAR bytes |
+|---|---:|---:|---:|---:|
+| One-time graph prefetch | 4.334 | 551 | 274 | 1,443,124 |
+| Unprefetched job | 2.670, 6.944 | 582 | 280 | 7,098,996 |
+| Prefetched job | 1.166, 1.016 | 32 | 6 | 5,655,872 |
+
+Every job returned the reference aggregate path and matched all 267 app
+and crate derivations and four app NAR hashes. The prefetched jobs made
+94.5% fewer requests. The one-time prefetch moved work ahead of the job,
+not out of the single-job critical path if done on demand. For the two
+sampled jobs, total measured time including one prefetch was 6.516 s
+versus 9.614 s for two unprefetched jobs. This excludes distributing the
+seed and does not establish a general break-even point. Raw evidence:
+`/var/tmp/unit2nix-worker.in_xdi89`.
