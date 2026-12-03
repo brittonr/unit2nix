@@ -1,0 +1,11 @@
+[package]
+name = "edit-app-a"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = ["edit-leaf/alpha"]
+
+[dependencies]
+edit-shared = { path = "../edit-shared" }
+edit-leaf = { path = "../edit-leaf", default-features = false }

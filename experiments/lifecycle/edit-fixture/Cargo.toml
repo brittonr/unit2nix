@@ -1,0 +1,3 @@
+[workspace]
+resolver = "2"
+members = ["edit-app-a", "edit-app-b", "edit-shared", "edit-leaf"]
