@@ -106,3 +106,45 @@ semantics. These trials do not isolate which changed host or seed condition
 accounts for the earlier gap.
 
 Raw evidence: `/var/tmp/unit2nix-direct.6O5coG` on the measurement host.
+
+## Producer cost split
+
+Timed the inner Nix 2.34.6 command in the shared producer on the same
+pinned snapshot and CPU set, with plans pre-realized and a fresh private
+seed for each probe. Read-only `nix-instantiate --eval --strict --attr
+drvPath` forced the aggregate path but did not register it. Both probes
+predicted the ordinary generated `.drv` path. All six write-enabled
+probes emitted the original text-addressed `.drv` bytes.
+
+| Inner command | Wall time (s), two samples |
+|---|---:|
+| Read-only evaluation | 0.725, 1.423 |
+| Normal instantiation | 9.391, 27.699 |
+| Automatic store deduplication disabled | 29.759, 17.438 |
+| Metadata fsync disabled | 25.957, 23.695 |
+
+The write-enabled command spent only 1.1–2.4 CPU seconds in the measured
+child process, which excludes the recursive server. This points at work
+on the recursive store path, not at slow Nix expression evaluation; the
+probe does not split daemon protocol, scheduling, and disk costs. Neither
+store setting demonstrated a repeatable win; no default was changed.
+Raw profiler evidence: `/var/tmp/unit2nix-profile.VvIp4V`.
+
+### Reuse the producer build trace
+
+Copying the producer by `.drv^out` between private local stores transferred
+its build trace (the output-to-path mapping) and generated `.drv` closure.
+The unsigned trace needed an explicit trust override for this scratch-only
+copy; no global trust setting was changed. The copied trace alone was not
+enough: the producer still required the four plan paths to resolve. After
+seeding those paths, the original `sharedProducer` installable returned
+the exact output with all builders disabled.
+
+Starting from that seed, with no compiled crate or app outputs present,
+the unchanged `shared` installable started its first crate in 2.255 s
+without running the producer. All 267 app and crate `.drv` files matched
+the reference bytes, and all four rebuilt app NAR hashes matched. This
+demonstrates reuse once imported, not a net speedup including transfer:
+the build took 147.299 s and the import was outside the timed interval.
+This is local-store reuse, not proof of substitution through a signed
+binary cache. Raw evidence: `/var/tmp/unit2nix-reuse.KPCx3l`.
