@@ -209,3 +209,30 @@ producer, started its first crate at 4.609 s, and finished in 114.349 s.
 It built all 263 crates locally; all 267 app and crate `.drv` files and
 four app NAR hashes matched. This is one full build, not a paired
 end-to-end speedup estimate. Raw evidence: `/var/tmp/unit2nix-http.2c2xXy`.
+
+### Paired remote-cache full builds
+
+Served the same signed graph-only cache from a separate host (`aspen3`)
+over HTTP/1.1 through an authenticated SSH tunnel. No delay was injected.
+Remote builders were disabled: all crate compilation ran on the same
+client. The control regenerated the shared graph locally with no cache.
+Both routes used the same frozen source, fresh private stores cloned from
+one checked seed, the same CPU affinity, and eight jobs with two cores per
+job. The four runs were ordered regeneration, remote, remote, regeneration.
+The timer includes serving and registering cache objects, but excludes
+uploading the cache and creating the SSH tunnel.
+
+| Run order | First crate (s) | Crate build span (s) | Runnable outputs (s) |
+|---|---:|---:|---:|
+| Regenerate 1 | 12.968 | 120.934 | 134.171 |
+| Remote cache 1 | 3.426 | 116.217 | 120.318 |
+| Remote cache 2 | 3.293 | 170.008 | 173.779 |
+| Regenerate 2 | 56.397 | 126.479 | 183.212 |
+
+Both cache runs skipped the producer. All four runs rebuilt 263 crates;
+all 267 app and crate `.drv` files and all four app NAR hashes matched the
+reference. The cache removed 9.5 s and 53.1 s from time to first crate in
+the two pairs. The total wins were 13.9 s and 9.4 s, but the crate build
+span varied by 54 s between cache runs. These runs support a startup win
+on this endpoint, not a reliable end-to-end speedup estimate. No defaults
+changed. Raw evidence: `/var/tmp/unit2nix-remote.ggtrB7`.
