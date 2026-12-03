@@ -70,6 +70,18 @@ ws = unit2nix.lib.x86_64-linux.buildFromUnitGraphAuto {
 
 Plan is generated at eval time via [import-from-derivation](https://nix.dev/manual/nix/latest/language/import-from-derivation). Works everywhere except Hydra.
 
+For native `x86_64-linux` builds only, set `dynamic = true` to generate and
+replay the plan during realization. This experimental mode exposes only
+`ws.allWorkspaceMembers`; use the default IFD route for individual member,
+test, or Clippy outputs. It re-imports stock nixpkgs from `pkgs.path`, so use
+unmodified nixpkgs build packages rather than custom crate builders or overlays.
+The workspace source and lockfile must be available at evaluation time.
+
+The flag requires Nix 2.36.0 with `dynamic-derivations`, `ca-derivations`, and
+`recursive-nix` enabled, plus Nix 2.34.6 in the pinned package set for recursive
+evaluation. Dynamic outputs may not substitute from a binary cache. This is
+opt-in; the ordinary auto builder still uses IFD.
+
 ### Native plugin (trusted projects only)
 
 The optional native plugin runs Cargo during evaluation with the evaluator's privileges, outside the Nix build sandbox. Do not enable it when evaluating untrusted flakes. Prefer checked-in plans, or sandboxed IFD where permitted. See [the native plugin trust model](docs/plugin-trust.md).
