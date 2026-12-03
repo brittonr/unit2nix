@@ -176,3 +176,36 @@ transfer and registration, but not publishing the cache. One local-file
 sample shows that signed substitution preserves exactness, not a net
 end-to-end win over regenerating the graph or a result for network caches.
 Raw evidence: `/var/tmp/unit2nix-signed.nyaZsH`.
+
+### HTTP graph delivery
+
+Used the same signed cache and frozen source, served over loopback HTTP/1.1
+with either no added delay or 20 ms of server-side delay per response.
+This isolates sensitivity to request latency; it does not model TLS,
+bandwidth limits, packet loss, or a production cache server. All trials
+started in fresh private stores with the same valid-path inventory and
+used the same CPU affinity as the direct-derivation trials. Each HTTP
+trial used a fresh endpoint to avoid warming Nix's narinfo cache.
+Regeneration had no substituters; cache-only producer probes disabled all
+builders and enforced signatures.
+
+| Time to realize the producer installable | Elapsed (s) |
+|---|---:|
+| Regenerate, no cache | 15.091, 16.548 |
+| HTTP, 0 ms delay, 25 connections / 16 substitution jobs | 8.332 |
+| HTTP, 20 ms delay, 25 connections / 16 substitution jobs | 4.664, 4.310 |
+| HTTP, 20 ms delay, 64 connections / 64 substitution jobs | 33.971, 21.909 |
+
+Every path produced byte-identical aggregate `.drv` bytes. Each HTTP
+producer probe fetched 274 `.narinfo` files and 274 NARs, plus the signed
+trace. Default-concurrency HTTP delivery beat regeneration in these runs.
+The single zero-delay sample was slower than the delayed pair, so these
+samples don't estimate the effect of latency alone. Raising both limits
+was slower in this setup; the experiment does not isolate which limit or
+server behavior caused that. No defaults changed.
+
+The separate full build at 20 ms with default concurrency skipped the
+producer, started its first crate at 4.609 s, and finished in 114.349 s.
+It built all 263 crates locally; all 267 app and crate `.drv` files and
+four app NAR hashes matched. This is one full build, not a paired
+end-to-end speedup estimate. Raw evidence: `/var/tmp/unit2nix-http.2c2xXy`.
