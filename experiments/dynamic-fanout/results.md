@@ -148,3 +148,31 @@ demonstrates reuse once imported, not a net speedup including transfer:
 the build took 147.299 s and the import was outside the timed interval.
 This is local-store reuse, not proof of substitution through a signed
 binary cache. Raw evidence: `/var/tmp/unit2nix-reuse.KPCx3l`.
+
+### Signature-checked binary cache
+
+With Nix 2.36.0, a `file://` cache successfully substituted the shared
+producer by installable in a fresh private seed with all builders disabled.
+The cache held the four plan outputs, generated `.drv` closure, and
+producer build trace; it held no compiled crates or application outputs.
+The test used an ephemeral key and per-command signature enforcement and
+trust settings. The cache URL's `secret-key` signed NAR metadata but did
+not sign the existing producer trace. With that cache the plans substituted
+and Nix rejected the unsigned trace. Without the trusted public key even
+the plans were rejected. Building the original producer in a scratch store
+with `secret-key-files` set to the ephemeral key signed the trace; copying
+that output by `.drv^out` exported the signed trace along with its closure.
+
+| Fresh-store probe | Elapsed (s) |
+|---|---:|
+| Producer substituted by installable, builders disabled | 17.187 |
+| Signed-cache shared build: time to first local crate | 16.092 |
+| Signed-cache shared build: runnable outputs | 150.895 |
+
+The full build did not run the producer; it built all 263 crates locally.
+All 267 app and crate derivations matched the reference bytes, and all
+four independently built app NAR hashes matched. Timings include graph
+transfer and registration, but not publishing the cache. One local-file
+sample shows that signed substitution preserves exactness, not a net
+end-to-end win over regenerating the graph or a result for network caches.
+Raw evidence: `/var/tmp/unit2nix-signed.nyaZsH`.
