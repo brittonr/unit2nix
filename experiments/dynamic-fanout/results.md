@@ -259,3 +259,34 @@ size should not be confused with bytes fetched by the client. This test
 shows a sufficient cache, not that all 527 crate outputs are required or
 that the timing generalizes to a remote endpoint. Raw evidence:
 `/var/tmp/unit2nix-fullcache.cadTu7`.
+
+### Reduced signed publication
+
+Traced the expanded signed cache with HTTP/1.1 on loopback. The broad
+control successfully looked up 284 distinct `.narinfo` entries, just
+four of which were crate output paths. All four were downloaded. The
+reduced publication used the fetched paths and all seven signed trace
+targets as roots, retained every transitive NAR reference, and reused the
+metadata, payloads, and traces byte-for-byte. The original cache was not
+modified. Each probe used a fresh copy of the original seed and a fresh
+HTTP endpoint, with signature checking on and all builders and IFD off.
+
+The broad publication contained 697,119,092 bytes; the first passing
+reduced publication contained 32,708,539 bytes (95.3% smaller). Both
+served the same 7,098,996 bytes of compressed NAR payloads. These sizes
+count file contents, not allocated filesystem blocks.
+
+| Publication | Crate outputs in cache | Cache-only result |
+|---|---:|---|
+| Broad control | 527 | Passed in 7.753 s |
+| Reduced, two independent stores | 4 | Passed in 10.028 and 6.480 s |
+| Omit any one of the four | 3 | Failed in all four probes |
+| Omit all four | 0 | Failed |
+
+Each passing run returned the original aggregate path without building
+anything, matched all 267 app and crate derivation bytes, and matched all
+four app NAR hashes. The four retained crate paths were the `out` outputs
+of sample-bin, ripgrep, fd-find, and bat. Their individual omissions show
+that none can be dropped from this candidate with this seed. This does not
+establish a globally minimum closure or a reliable startup-time win. Raw
+evidence: `/var/tmp/unit2nix-reduced.akvjt1hn`.
