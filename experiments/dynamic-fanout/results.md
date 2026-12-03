@@ -495,3 +495,31 @@ All ten builds matched their published aggregate paths, runtime-closure
 NAR hashes, and both executable SHA-256s. The two dynamic conditions
 built the same 48 crate derivations, which matched byte-for-byte. Raw
 evidence: `/var/tmp/unit2nix-batchbuild.Wk8NR3`.
+
+### Two-workspace no-op and one-line rebuilds
+
+Cloned each completed batch build into a private store. No-op runs used
+the original installables and input paths. Edited runs changed the sample
+library's greeting from `Hello` to `Howdy`; both Cargo manifests and both
+lockfiles stayed fixed. The static routes reused their plans. The edited
+dynamic adapter replaced only the sample source and plan in the shared
+producer, using the original ripgrep replay and plan. Source freezing,
+store cloning and output checks were outside the timer. IFD, remote
+builders, and substitution were disabled in every timed run.
+
+| Route | No-op median (s), three runs | Edited rebuild (s), two runs | Crates rebuilt |
+|---|---:|---:|---|
+| unit2nix, pre-generated plans | 1.233 | 5.040, 5.547 | sample-lib, sample-bin |
+| crate2nix | 1.139 | 6.626, 6.200 | sample-lib, sample-bin |
+| cargo2nix | 2.092 | 10.630, 7.370 | sample-lib, sample-bin, sample-macro, sample-build-script |
+| unit2nix, shared dynamic | 1.569 | 19.564, 25.970 | sample-lib, sample-bin |
+
+All twelve no-ops started zero builds and matched their original output
+paths and runtime-closure NAR hashes. Both dynamic edit runs rebuilt one
+sample planner and the shared producer, then the same two crate `.drv`
+paths as static unit2nix. The first crate did not start until 18.18 and
+22.35 s. No route rebuilt ripgrep, and its executable hash was unchanged
+within each route. Both edit runs per route printed the new greeting and
+matched each other on output path, both binary hashes, and runtime-closure
+NAR hashes. Edited static and dynamic unit2nix binaries matched each other
+byte-for-byte. Raw evidence: `/var/tmp/unit2nix-rebuild.pC0zkU`.
