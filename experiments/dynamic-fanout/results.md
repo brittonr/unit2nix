@@ -462,3 +462,36 @@ static routes on request count. Including one-time preparation, the two
 dynamic jobs took 9.047 s versus 5.494 s without preparation. The timing
 variation, with two observations per condition, does not support a
 cross-tool latency ranking. Raw evidence: `/var/tmp/unit2nix-batch.CRfNTs`.
+
+### Two-workspace cold compilation after graph prefetch
+
+Reused the exact two-app installables and seed from the cache experiment.
+The prefetch arm fetched only `sharedProducer` by installable with
+signature verification and builders disabled, then cloned that seed for
+each cold build. Verified that neither seed contained any compiled crate
+or aggregate outputs. Timed compilation disabled substitution, remote
+builders, and IFD for every arm and used the same pinned CPUs, eight
+jobs, and two cores per job. The second round reversed the first round's
+order. Seed cloning and output verification were outside the timer.
+
+| Route | First crate (s), two runs | Runnable batch (s), two runs | Crate builds per run |
+|---|---:|---:|---:|
+| unit2nix, pre-generated plans | 1.28, 2.05 | 44.51, 64.08 | 48 |
+| crate2nix | 1.91, 3.33 | 46.17, 76.56 | 48 |
+| cargo2nix | 2.41, 7.09 | 30.89, 56.56 | 49 |
+| unit2nix, dynamic regeneration | 10.63, 24.40 | 64.56, 79.13 | 48 |
+| unit2nix, signed graph prefetched | 1.63, 1.17 | 47.39, 48.61 | 48 |
+
+The one-time signed graph prefetch took 1.81 s and substituted 53 paths.
+The prefetched builds ran no producer and substituted no paths during
+compilation. Compared with dynamic regeneration, prefetch saved 17.17 s
+and 30.52 s end to end before charging seed preparation. It brought the
+first crate start into the range of the pre-generated unit2nix route.
+The large differences between rounds do not support a fixed cold-build
+ranking across the tools: cargo2nix finished first in round one, while
+prefetched unit2nix finished first in round two.
+
+All ten builds matched their published aggregate paths, runtime-closure
+NAR hashes, and both executable SHA-256s. The two dynamic conditions
+built the same 48 crate derivations, which matched byte-for-byte. Raw
+evidence: `/var/tmp/unit2nix-batchbuild.Wk8NR3`.
