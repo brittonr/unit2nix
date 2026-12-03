@@ -385,3 +385,39 @@ One sample per route (with different build implementations and no order
 rotation) is a functional pilot, not a ranking. It does not measure
 isolated generation, time to first crate, or ripgrep. Raw evidence:
 `/var/tmp/unit2nix-compare.uvD4WM`.
+
+### Head-to-head ripgrep 15.1.0
+
+Used the original pinned ripgrep source (`4519153e5e461527f4bca45b042fff45c4ec6fb9`),
+the same lockfile, compiler, nixpkgs, and comparator versions as the sample
+pilot (with ripgrep's own lockfile). All routes built the default-feature
+release `rg` binary, without optional PCRE2. Cold runs used eight jobs, two
+cores per job, the same pinned CPU set, independent copies of one seed, no
+substitution, and no remote builders. The static unit2nix route used a
+pre-generated plan; the dynamic route requested only the ripgrep producer,
+not the multi-app shared aggregate. Cold order was unit2nix, crate2nix,
+cargo2nix, dynamic, then the reverse. Each signed-cache probe cloned the
+same seed and disabled local builders, remote builders, and IFD.
+
+| Route | First crate (s), two runs | Cold runnable (s), two runs | Signed file-cache only (s) | Compressed transfer (MB) |
+|---|---:|---:|---:|---:|
+| unit2nix, pre-generated plan | 1.86, 11.00 | 50.54, 67.21 | 2.64 | 1.394 |
+| crate2nix | 2.25, 1.59 | 82.07, 54.47 | 4.07 | 1.394 |
+| cargo2nix | 5.06, 3.70 | 39.91, 48.31 | 4.08 | 1.522 |
+| unit2nix, dynamic producer | 23.73, 28.72 | 85.32, 89.32 | 5.79 | 2.972 |
+
+One-off preflight generation took 1.392 s for crate2nix and 0.405 s
+for locked cargo2nix. In the two dynamic runs, the planner build took
+1.092 and 0.483 s and the recursive producer took 19.324 and 24.806 s.
+The generator CLI timings and planner build events have different timing
+boundaries and are not an isolated generator speed comparison.
+
+Every cold run built 34 crates. All runs agreed on reported version,
+PCRE2/SIMD settings, and smoke-test search output. Each route's two cold
+runs and cache-only run matched its own output path, binary SHA-256, and
+runtime-closure NAR hashes. The two unit2nix binaries also matched each
+other byte-for-byte; the comparator binaries differed. Cargo2nix
+finished fastest in both cold runs; the dynamic route was slowest in both
+cold runs and the single cache-only pass. This single-workspace result
+does not test the multi-workspace prefetch optimization. Raw evidence:
+`/var/tmp/unit2nix-rg.PHhSme`.
