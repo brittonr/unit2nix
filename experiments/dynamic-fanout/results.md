@@ -236,3 +236,26 @@ the two pairs. The total wins were 13.9 s and 9.4 s, but the crate build
 span varied by 54 s between cache runs. These runs support a startup win
 on this endpoint, not a reliable end-to-end speedup estimate. No defaults
 changed. Raw evidence: `/var/tmp/unit2nix-remote.ggtrB7`.
+
+### Final installable with all builders disabled
+
+Used the original `shared` installable, the same frozen graph, three
+independent copies of the same seed, and signature enforcement with
+ephemeral keys. All probes disabled local and remote builders and IFD.
+The publisher built in a separate store, signing the realized build
+traces. Probe times exclude publisher builds and cache export.
+
+| Signed file-cache contents | Fresh-store result |
+|---|---|
+| Plans and final runtime closure | Failed in 6.742 s: could not obtain producer output |
+| Above plus generated derivation closure and seven build traces | Failed in 8.153 s: requested uncached crate outputs |
+| Above plus 527 realized crate output paths and their closures | Passed in 3.509 s, no builds |
+
+The last run returned the exact reference aggregate path; all four app
+NAR hashes matched the independently built reference. Nix reported 284
+paths fetched and 12.75 MB of compressed transfer. The broad export grew
+the cache's on-disk size from 45 to 681 MiB, so publication cost and cache
+size should not be confused with bytes fetched by the client. This test
+shows a sufficient cache, not that all 527 crate outputs are required or
+that the timing generalizes to a remote endpoint. Raw evidence:
+`/var/tmp/unit2nix-fullcache.cadTu7`.
