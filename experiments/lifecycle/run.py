@@ -17,8 +17,13 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 WORKLOADS = ("sample", "ripgrep", "ripgrep-pcre2", "fd", "bat", "nushell", "batch-1", "batch-2", "batch-4")
 ROUTES = ("static", "ifd", "dynamic", "shared", "brp", "crate", "cargo")
+EXPERIMENT_ROUTES = ("shared-lean",)
 LOCAL = ["--option", "builders", "", "--option", "post-build-hook", ""]
 COLD = LOCAL + ["--option", "substitute", "false", "--option", "substituters", "", "--option", "secret-key-files", ""]
+
+
+def target_for(route):
+    return "shared" if route in ("prefetched", "shared-lean") else route
 
 
 def read_json(path):
@@ -181,7 +186,13 @@ def prepare(args):
     if work.is_relative_to(ROOT):
         raise ValueError("evidence directory must be outside the checkout")
     work.mkdir(parents=True)
-    revision, snapshot = frozen(work, args.source_patch)
+    prior = read_json(args.edit_from / "config.json") if args.edit_from else None
+    if prior:
+        if not args.sample_source or args.source_patch or prior["workload"] != args.workload:
+            raise ValueError("edit preparation needs the same workload, --sample-source, and no snapshot patch")
+        revision, snapshot = prior["revision"], prior["snapshot"]
+    else:
+        revision, snapshot = frozen(work, args.source_patch)
     manifest = work / "sources.json"
     expression = snapshot + "/experiments/dynamic-fanout/default.nix"
     flags = ["--impure", "-f", expression, "--argstr", "workload", args.workload]
@@ -190,15 +201,31 @@ def prepare(args):
         names = list(names.values())
     apps = json.loads(nix("eval", *flags, "--json", "--apply", "builtins.attrNames", "sources"))
     sources = {}
+    if args.sample_source:
+        if "sample" not in apps or any(r in ("crate", "cargo") for r in (args.routes or ROUTES)):
+            raise ValueError("--sample-source requires a workload with sample and no comparator route")
+        sources["sample"] = nix("store", "add", "--mode", "nar", "--name", "sample-source",
+                                str(args.sample_source.resolve()))
+    if prior:
+        previous_sources = read_json(Path(prior["sourceManifest"]))
+        if sources["sample"] == previous_sources.get("sample"):
+            raise ValueError("sample source is unchanged")
     for app in apps:
         if app != "sample":
-            sources[app], _ = logged(work, "source-" + app, "build", *LOCAL, *flags,
-                                     *build_flags(args), "sources." + app)
+            if prior:
+                sources[app] = previous_sources[app]
+            else:
+                sources[app], _ = logged(work, "source-" + app, "build", *LOCAL, *flags,
+                                         *build_flags(args), "sources." + app)
     save(manifest, sources)
     flags += ["--argstr", "sourceManifest", str(manifest)]
     selected = args.routes or ROUTES
+    if "shared-lean" in selected and "shared" not in selected:
+        raise ValueError("shared-lean preflight requires the shared control")
     comparisons = [r for r in selected if r in ("crate", "cargo")]
     route_flags = {r: flags for r in selected}
+    if "shared-lean" in selected:
+        route_flags["shared-lean"] = [*flags, "--argstr", "producerMode", "lean"]
     preparation = {}
     pins = {snapshot, *sources.values()}
     coverage = {}
@@ -215,36 +242,65 @@ def prepare(args):
             continue
         try:
             out, seconds = logged(work, "preflight-" + route, "build", *LOCAL, *ifd_flag(route),
-                                  *route_flags[route], *build_flags(args), route)
+                                  *route_flags[route], *build_flags(args), target_for(route))
             verify_behavior(Path("/"), out, names, args.workload)
             references[route] = identity(Path("/"), out, names)
             coverage[route] = {"status": "ready", "untimedPreflightSeconds": seconds}
         except (RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
             coverage[route] = {"status": "preflight-failed", "error": str(exc)}
+    if "shared-lean" in selected:
+        a, b = references.get("shared"), references.get("shared-lean")
+        def payload(ref):
+            return ref["binaries"], ref["nars"][ref["path"]], {
+                path: h for path, h in ref["nars"].items() if path != ref["path"]
+            }
+        # The outer I/A wrapper includes the producer identity. Everything it wraps is exact.
+        if a is None or b is None or payload(a) != payload(b):
+            save(work / "producer-preflight.json", {"coverage": coverage, "references": references})
+            raise ValueError("producer preflight failed or wrapper/runtime payload differs")
     config = {"snapshot": snapshot, "revision": revision, "sourceManifest": str(manifest),
               "count": len(apps), "workload": args.workload, "nixArgs": flags, "apps": apps,
               "binaries": names, "routes": list(references), "routeArgs": route_flags, "coverage": coverage,
               "references": references, "preparation": preparation, "host": platform.uname()._asdict(),
               "cpuAffinity": sorted(os.sched_getaffinity(0)), "nixVersion": nix("--version")}
+    if prior:
+        config["editFrom"] = str(args.edit_from.resolve())
     save(work / "config.json", config)
     if not references:
         raise RuntimeError("no route passed preflight")
     graph = {}
     targets = set()
+    emitted = {}
+    emitted_roots = {}
     for route in references:
-        if route in ("dynamic", "shared"):
-            producers = ["sharedProducer"] if route == "shared" else ["producers." + app for app in apps]
+        if route in ("dynamic", "shared", "shared-lean"):
+            producers = ["sharedProducer"] if target_for(route) == "shared" else ["producers." + app for app in apps]
+            route_args = route_flags[route]
             for producer in producers:
-                child, _ = logged(work, "preflight-" + producer, "build", *LOCAL, *flags,
+                child, _ = logged(work, f"preflight-{route}-{producer}", "build", *LOCAL, *route_args,
                                   *build_flags(args), producer)
-                graph.update(json.loads(nix("derivation", "show", "--recursive", child))["derivations"])
-            graph.update(json.loads(nix("derivation", "show", "--recursive", *flags, *producers))["derivations"])
+                child_graph = json.loads(nix("derivation", "show", "--recursive", child))["derivations"]
+                graph.update(child_graph)
+                if "shared-lean" in references and target_for(route) == "shared":
+                    emitted_roots[route] = Path(child).name
+                    emitted[route] = {p: hashlib.sha256(Path("/nix/store", p).read_bytes()).hexdigest()
+                                      for p in child_graph if kind(p) in ("crate", "aggregate")}
+            graph.update(json.loads(nix("derivation", "show", "--recursive", *route_args, *producers))["derivations"])
         else:
             route_args = route_flags[route]
             root = nix("eval", *ifd_flag(route), *route_args, "--raw", route + ".drvPath").removeprefix("/nix/store/")
             targets.add(root)
             graph.update(json.loads(nix("derivation", "show", "--recursive", *ifd_flag(route),
                                         *route_args, route))["derivations"])
+    if "shared-lean" in emitted:
+        save(work / "producer-drvs.json", emitted)
+        def emitted_payload(route):
+            files = emitted[route].copy()
+            return files.pop(emitted_roots[route]), files
+        if emitted_payload("shared") != emitted_payload("shared-lean"):
+            raise ValueError("shared producer variants emitted different aggregate, app or crate derivations")
+        config["producerDerivations"] = emitted
+        save(work / "config.json", config)
     if "ifd" in references:
         graph.update(json.loads(nix("derivation", "show", "--recursive", *flags,
                                     *("plans." + app for app in apps)))["derivations"])
@@ -260,9 +316,10 @@ def prepare(args):
 
 
 def trial(root, evidence, config, route, args):
-    installable = "shared" if route == "prefetched" else route
+    ref_route = "shared" if route == "prefetched" else route
+    installable = target_for(route)
     command = ["nix", "build", "--store", uri(root), *COLD, *ifd_flag(installable), *build_flags(args),
-               "--log-format", "internal-json", *config["routeArgs"][installable], installable]
+               "--log-format", "internal-json", *config["routeArgs"][ref_route], installable]
     save(evidence / "command.json", command)
     active = {}
     builds = []
@@ -292,10 +349,14 @@ def trial(root, evidence, config, route, args):
         try:
             path = (evidence / "output").read_text().strip()
             result["identity"] = identity(root, path, config["binaries"])
-            if result["identity"] != config["references"][installable]:
+            if result["identity"] != config["references"][ref_route]:
                 result["error"] = "output path, binary, or runtime NAR differs from preflight"
             else:
                 verify_behavior(root, path, config["binaries"], config["workload"])
+                measured = config.get("producerDerivations", {}).get(ref_route, {})
+                for name, sha in measured.items():
+                    if hashlib.sha256((root / "nix/store" / name).read_bytes()).hexdigest() != sha:
+                        raise ValueError(f"emitted derivation changed: {name}")
                 for build in builds:
                     drv = build["drv"]
                     if build["kind"] == "crate" and (root / drv.removeprefix("/")).read_bytes() != Path(drv).read_bytes():
@@ -320,6 +381,26 @@ def cold(args):
     routes = args.routes or config["routes"]
     if not set(routes) <= set(config["routes"]):
         raise ValueError("requested route did not pass preflight; inspect config.json coverage")
+    if config.get("editFrom"):
+        if args.graph_seed or set(routes) != {"shared", "shared-lean"}:
+            raise ValueError("source-edit benchmark requires both producer routes and no graph seed")
+        old_work = Path(config["editFrom"])
+        old = read_json(old_work / "config.json")
+        warm = dest / "warmup"
+        warm.mkdir()
+        warm_store = warm / "store"
+        clone(seed, warm_store)
+        with (old_work / "base.paths").open() as paths:
+            subprocess.run(["nix", "copy", "--from", uri(old_work / "base"),
+                            "--to", uri(warm_store), "--option", "require-sigs", "false", "--stdin"],
+                           stdin=paths, check=True)
+        for route in routes:
+            evidence = warm / route
+            evidence.mkdir()
+            result = trial(warm_store, evidence, old, route, args)
+            if result["status"] or "error" in result:
+                raise ValueError(f"failed to warm {route}; see {evidence}")
+        seed, expected = warm_store, inventory(warm_store)
     seeds = {route: (seed, expected) for route in routes}
     if args.graph_seed:
         if "shared" not in config["routes"]:
@@ -334,6 +415,7 @@ def cold(args):
         seeds["prefetched"] = (graph_seed, graph_paths)
     report = {"workload": config["workload"], "blocks": [], "coverage": config["coverage"],
               "jobs": args.jobs, "cores": args.cores, "orderSeed": args.order_seed}
+    report["trialKind"] = "warm-source-edit" if config.get("editFrom") else "cold"
     order = list(routes)
     random.Random(args.order_seed).shuffle(order)
     for block in range(args.blocks):
@@ -349,6 +431,11 @@ def cold(args):
             if inventory(root) != trial_inventory:
                 raise ValueError(f"seed inventory mismatch: {root}")
             result = trial(root, evidence, config, route, args)
+            if config.get("editFrom") and not result["status"] and "error" not in result:
+                rebuilt = [b["drv"] for b in result["builds"] if b["kind"] == "crate"]
+                if not rebuilt or any("-rust_sample-" not in p for p in rebuilt):
+                    result["error"] = f"expected only sample crates to rebuild: {rebuilt}"
+                    save(evidence / "result.json", result)
             row["trials"].append(result)
             save(dest / "cold-results.json", report)
             if not args.keep_stores:
@@ -378,12 +465,14 @@ def main():
         p = commands.add_parser(name)
         p.set_defaults(execute=execute)
         p.add_argument("work", type=Path)
-        p.add_argument("--routes", nargs="+", choices=ROUTES)
+        p.add_argument("--routes", nargs="+", choices=(*ROUTES, *EXPERIMENT_ROUTES))
         p.add_argument("--jobs", type=int, default=8)
         p.add_argument("--cores", type=int, default=2)
         if name == "prepare":
             p.add_argument("--workload", choices=WORKLOADS, default="batch-2")
             p.add_argument("--source-patch", type=Path, help="apply a patch only to the frozen checkout")
+            p.add_argument("--sample-source", type=Path, help="archive a separate sample source tree")
+            p.add_argument("--edit-from", type=Path, help="reuse an earlier preparation's evaluator and warm its outputs")
         else:
             p.add_argument("--blocks", type=int, default=5)
             p.add_argument("--order-seed", type=int, default=0)

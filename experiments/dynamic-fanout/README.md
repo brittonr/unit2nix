@@ -40,6 +40,43 @@ Alternate order across repeats. Use `--mode eval` on a separate seed copy to mea
 
 Check correctness separately: compare each separate producer's emitted `.drv` and the matching reference of the shared producer's emitted aggregate (`nix-store -q --references`) to `ifdGraphs.<app>.drvPath`. Compare bytes and smoke-test all four binaries in all three outputs. Keep raw `command.json`, `events.jsonl`, `result.json`, source identities, and route output paths with each sample.
 
+## Lean shared producer
+
+For a matched batch-2 comparison, use `--argstr workload batch-2` with
+`shared` (or `sharedProducer` to isolate it). The default
+`--argstr producerMode control` uses `runCommand` and `jq`; select the variant
+with `--argstr producerMode lean`. Lean runs the pinned inner Nix directly
+from a minimal Bash builder and checks the crate limit on the same parsed
+plan used for replay. Both cap plan size before reading JSON, apply the same
+evaluation timeout and no-IFD setting, and use the same replay and native Nix
+derivation writer. Include **both** `sharedProducer` dependency graphs in
+the seed, but not the producer outputs themselves.
+
+For a source-only edit, keep the experiment snapshot fixed. Put the pristine
+sample workspace in the store, put a copy with only an `.rs` edit in the
+store, and use their paths as the `sample` entry in separate source manifests.
+Pin the same `ripgrep` source in both; seed the sample archive for each trial
+as well. Without `sample`, the planner and replay use the sample workspace
+from the snapshot as before.
+
+For diagnostic runs, add `--arg profileProducer true` and `-L` to both modes
+(or `--workload batch-2 --producer-mode lean --profile-producer` on
+`measure.py`, omitting `--producer-mode lean` for the control). The builder log
+records `fanout-producer-phase MODE PHASE EPOCH_SECONDS` after shell setup
+(`start`), the inner Nix version check (`version`), the shell guards
+(`guards`), the recursive instantiation (`replay`), and the output copy
+(`copy`). The lean crate-count guard is **inside** the instantiation interval;
+that interval also includes nixpkgs import, graph evaluation, and registration
+of the `.drv` files. Profiling changes the outer producer identity, so pair
+profiled runs with each other and use unprofiled runs for headline timings.
+
+Verify both modes for each source revision: compare the emitted aggregate
+`.drv` path and bytes, the app and `rust_` crate `.drv` paths and bytes in its
+recursive graph, and the final `shared` output NAR hash. The final
+input-addressed store paths differ because the wrapper depends on different
+producers via `outputOf`; both should be the same symlink to the same inner
+aggregate output.
+
 Run `bash experiments/dynamic-fanout/cache-control.sh` for a conventional input-addressed positive control. It tests known-path transfer and installable substitution in separate fresh stores with no builders, using only a local file cache.
 
 ## Repeatable rebuild comparison

@@ -1,5 +1,5 @@
 # Compare one aggregate build with independent Cargo planners.
-{ count ? 4, sourceManifest ? null, workload ? null }:
+{ count ? 4, sourceManifest ? null, workload ? null, producerMode ? "control", profileProducer ? false }:
 let
   snapshot = builtins.getFlake ("path:" + toString ../..);
   system = "x86_64-linux";
@@ -10,20 +10,21 @@ let
   replayContext = { checkout = snapshot.outPath; nixpkgs = "${pkgs.path}"; };
   replayFlags = args: lib.concatStringsSep " " (lib.mapAttrsToList
     (key: value: "--argstr ${key} ${lib.escapeShellArg value}") args);
+  planSizeLimit = graph: ''test "$(wc -c < ${graph.plan})" -le 2097152'';
   planLimits = graph: ''
-    test "$(wc -c < ${graph.plan})" -le 2097152
+    ${planSizeLimit graph}
     jq -e '(.crates | length) <= ${toString graph.maxCrates}' ${graph.plan} >/dev/null
   '';
-  mkProducer = name: command: pkgs.runCommand "${name}.drv" {
+  producerVersion = "test \"$(nix --version)\" = 'nix (Nix) 2.34.6'";
+  producerAttrs = {
     __contentAddressed = true;
     outputHashMode = "text";
     outputHashAlgo = "sha256";
     requiredSystemFeatures = [ "recursive-nix" ];
+  };
+  mkProducer = name: command: pkgs.runCommand "${name}.drv" (producerAttrs // {
     nativeBuildInputs = [ pkgs.nix pkgs.jq ];
-  } ''
-    test "$(nix --version)" = 'nix (Nix) 2.34.6'
-    ${command}
-  '';
+  }) (command + "\n");
   instantiate = seconds: ''timeout ${toString seconds} nix-instantiate --extra-experimental-features ca-derivations \
     --option allow-import-from-derivation false --option max-call-depth 1000'';
   apps = rec {
@@ -31,7 +32,7 @@ let
       name = "sample";
       member = "sample-bin";
       bin = "sample-bin";
-      src = snapshot.outPath + "/sample_workspace";
+      src = if paths ? sample then builtins.storePath paths.sample else snapshot.outPath + "/sample_workspace";
       staticPlan = snapshot.outPath + "/sample_workspace/build-plan.json";
     };
     ripgrep = {
@@ -117,6 +118,7 @@ let
       };
       replayArgs = { inherit name member bin; src = toString input; planPath = plan.outPath; };
       producer = mkProducer "fanout-${name}" ''
+        ${producerVersion}
         ${planLimits { inherit plan maxCrates; }}
         drv=$(${instantiate evalSeconds} ${snapshot.outPath}/experiments/dynamic-fanout/replay.nix \
           ${replayFlags (replayContext // replayArgs)})
@@ -144,12 +146,26 @@ let
   sharedName = "fanout-shared-${label}";
   # Emit one text-addressed aggregate .drv; its inputs are the unchanged app drvs.
   # Nix only permits one `out` for producers whose name ends in .drv.
-  sharedProducer = mkProducer sharedName ''
-    ${lib.concatMapStringsSep "\n" planLimits graphs}
-    drv=$(${instantiate (lib.foldl' (total: graph: total + graph.evalSeconds) 0 graphs)} ${snapshot.outPath}/experiments/dynamic-fanout/shared-replay.nix \
-      ${replayFlags (replayContext // { apps = builtins.toJSON (map (g: g.replayArgs) graphs); })})
-    cp -- "$drv" "$out"
+  lean = producerMode == "lean";
+  phase = name: lib.optionalString profileProducer ''
+    printf 'fanout-producer-phase %s %s %s\n' '${producerMode}' '${name}' "$EPOCHREALTIME" >&2
   '';
+  sharedApps = map (g: g.replayArgs // lib.optionalAttrs lean { inherit (g) maxCrates; }) graphs;
+  sharedCommand = ''
+    ${phase "start"}${producerVersion}
+    ${phase "version"}${lib.concatMapStringsSep "\n" (if lean then planSizeLimit else planLimits) graphs}
+    ${phase "guards"}drv=$(${instantiate (lib.foldl' (total: graph: total + graph.evalSeconds) 0 graphs)} ${snapshot.outPath}/experiments/dynamic-fanout/shared-replay.nix \
+      ${replayFlags (replayContext // { apps = builtins.toJSON sharedApps; })})
+    ${phase "replay"}cp -- "$drv" "$out"
+  '' + phase "copy";
+  # Keep Nix's normal .drv registration; only skip stdenv setup and jq.
+  sharedProducer = if lean then builtins.derivation (producerAttrs // {
+    name = "${sharedName}.drv";
+    inherit system;
+    builder = "${pkgs.bashNonInteractive}/bin/bash";
+    args = [ "-ec" sharedCommand ];
+    PATH = lib.makeBinPath [ pkgs.coreutils pkgs.nix ];
+  }) else mkProducer sharedName sharedCommand;
   aggregate = route: pkgs.runCommand "fanout-${route}-${label}" { } ''
     mkdir -p "$out/bin"
     ${lib.concatMapStringsSep "\n" (graph:
@@ -163,6 +179,7 @@ let
 in
 assert builtins.currentSystem == system;
 assert workload != null || builtins.elem count [ 1 2 4 ];
+assert builtins.elem producerMode [ "control" "lean" ] || throw "dynamic-fanout: unknown producerMode ${producerMode}";
 {
   sources = builtins.listToAttrs (map (g: { inherit (g) name; value = g.src; }) graphs);
   plans = builtins.listToAttrs (map (g: { inherit (g) name; value = g.plan; }) graphs);
