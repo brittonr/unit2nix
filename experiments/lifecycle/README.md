@@ -113,3 +113,76 @@ objects absent from the old worker plus the updated store database. It checks
 same-path derivation bytes and realizes the revised installable on the refreshed
 worker without local builds. Old graph objects remain registered; this does
 not measure garbage collection or WAN transfer.
+
+## Optimization experiments
+
+Compare the shared producer with its minimal-shell variant. Both use
+the same recursive Nix replay and native derivation writer. The outer
+producer and installable store paths differ; the emitted `.drv` bytes,
+app/crate paths, final wrapper NAR, runtime closure and executables must match.
+
+```sh
+cp -R sample_workspace "$work/sample-base"
+cp -R "$work/sample-base" "$work/sample-edit"
+printf '\n// Source edit control.\n' >> "$work/sample-edit/sample-lib/src/lib.rs"
+python3 -B experiments/lifecycle/run.py prepare "$work/producer" \
+  --workload batch-2 --routes shared shared-lean --sample-source "$work/sample-base"
+python3 -B experiments/lifecycle/run.py prepare "$work/producer-edit" \
+  --workload batch-2 --routes shared shared-lean --sample-source "$work/sample-edit" \
+  --edit-from "$work/producer"
+python3 -B experiments/lifecycle/run.py cold "$work/producer" --blocks 5
+python3 -B experiments/lifecycle/run.py cold "$work/producer-edit" --blocks 5
+```
+
+The edit arm primes both unedited routes in the same private seed, outside
+the timer. Only sample crates may rebuild. For untimed diagnostics, add
+`--arg profileProducer true -L` when building `sharedProducer` directly.
+
+```sh
+python3 -B experiments/lifecycle/cache.py "$work/provisioning" \
+  --prepared "$work/batch-2" --count 2 --blocks 5 --compare-provisioning \
+  --reuse-publication "$work/cache"
+```
+
+This compares archive provisioning, direct signed Nix import, and on-demand
+realization from the same prepared base. Setup and delivery costs are charged
+to the 1/2/4/8-job prefixes; store staging and trial reset are not. The two
+prefetch arms must produce the same graph inventory and verify the producer
+offline. The import arm does not transfer a database snapshot.
+
+`python3 -B experiments/plan-input-reuse/probe.py` checks plan reuse in a
+three-crate fixture. It verifies invalidation and replay parity, not speed.
+The projection deliberately accepts only the fixture's workspace grammar;
+unrecognized inputs fall back to full-source planning.
+
+### Results and decisions
+
+The lean producer passed five cold and five warm source-edit pairs with exact
+payloads. It did not clear the runnable-time gate: median paired savings
+(control minus lean) were **−17.40 s** cold (mean −15.99 s, SE 12.93 s) and
+**1.89 s** after a source edit (mean 4.27 s, SE 3.23 s). Keep it opt-in. The
+instrumented producer spent 3.78–4.65 s in the recursive command, which
+includes evaluation and store registration; the plan guards took under 10 ms.
+A separate warm-host probe measured median startup at 38 ms, a lazy import
+forcing selected package roots at 1.00 s, and full replay at 1.77 s. These
+diagnostic probes do not partition replay or establish additive costs. The
+lean variant retains the nixpkgs evaluator; it does not test a pre-resolved
+package context.
+
+The projection probe passed all six edit cases and rejected five unsupported
+input shapes. The body edit reused the planner and changed only `app-a`;
+ordinary and projected replay emitted identical crate derivations. A separate
+ten-pair, plan-only probe including source staging saved a median **0.11 s**
+per edit (range −0.82 to +0.56 s). This is an invalidation proof for the fixture,
+not a demonstrated general-purpose speedup.
+
+Direct signed import passed all five blocks at each of the one- and
+two-workspace sizes. At eight jobs its median totals were 17.12 s and
+14.35 s, versus 20.88 s and 14.59 s for archive provisioning and 32.47 s
+and 29.95 s on demand. Relative to archive provisioning it cut bytes by
+51% and 12%. It beat on-demand delivery in every block at four jobs, but
+did not consistently improve the archive's two-job break-even. Prefer
+direct import for this CI experiment to avoid distributing the worker
+database, not because of a large independent latency win over the archive.
+These data are loopback results, with shared-host contention and no new
+four-workspace coverage.

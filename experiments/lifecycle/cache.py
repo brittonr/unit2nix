@@ -316,7 +316,8 @@ def equal_layout(evidence, root, key, args, cfg, native, dynamic, graph):
 
 
 def publishers(work, base, cfg, args, key, key_name, evidence):
-    for route, target in (("dynamic", "shared"), ("ifd", "ifd")):
+    routes = (("dynamic", "shared"), ("ifd", "ifd"))
+    for route, target in (routes[:1] if args.compare_provisioning else routes):
         root = work / ("publisher-" + route)
         item = evidence[route] = {"cloneSeconds": clone_seed(base, root)}
         save(work / "publishers.json", evidence)
@@ -381,7 +382,8 @@ def distribution(evidence, base, seed, worker, added, expected_inventory):
     require(set(inventory(worker)) == expected_inventory, "distributed seed registered a different inventory")
     return {"packSeconds": pack_seconds, "transferSeconds": transfer_seconds, "unpackSeconds": extract_seconds,
             "installSeconds": install_seconds, "seconds": pack_seconds + transfer_seconds + install_seconds,
-            "baseCloneSeconds": clone_seconds, "bytes": archive.stat().st_size, "paths": len(added)}
+            "baseCloneSeconds": clone_seconds, "bytes": archive.stat().st_size, "paths": len(added),
+            "requests": len(requests)}
 
 
 def stage(evidence, action):
@@ -394,6 +396,28 @@ def stage(evidence, action):
         result.update({"passed": False, "error": str(exc)})
     save(evidence / "result.json", result)
     return result
+
+
+def verify_derivations(root, graph):
+    require({p: sha256(root / p.lstrip("/")) for p in graph["generatedDerivations"]}
+            == graph["generatedDrvSha256"], "generated derivations differ from the publisher")
+
+
+def fetch_graph(evidence, root, cfg, dynamic, pubkey, required, result):
+    graph = dynamic["graph"]
+    fetch = result["fetch"] = cache_only(evidence, root, Path(dynamic["full"]["path"]), pubkey,
+                                        cfg["nixArgs"], ["sharedProducer"])
+    require(fetch["status"] == 0 and fetch["outputs"] == [graph["producerOutput"]],
+            "signed producer prefetch did not return the reference graph")
+    require(not fetch["buildStarts"], "prefetch unexpectedly started a local build")
+    after = set(inventory(root))
+    require(required | {graph["producerOutput"], *graph["planOutputs"], *graph["generatedDerivations"]} <= after,
+            "prefetch removed seed objects or failed to register the complete graph")
+    require(not (after & forbidden_paths(dynamic))
+            and not any(Path(p).name.split("-", 1)[1].startswith("rust_") and not p.endswith(".drv")
+                        for p in after), "prefetched seed contains compiled outputs")
+    verify_derivations(root, graph)
+    return after
 
 
 def prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=None):
@@ -410,22 +434,9 @@ def prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=Non
                 "nix", "copy", "--option", "require-sigs", "false", "--from", uri(base),
                 "--to", uri(fetched), "--stdin",
             ], stdin=roots)
-        result["fetch"] = cache_only(evidence, fetched, Path(dynamic["full"]["path"]), pubkey,
-                                    cfg["nixArgs"], ["sharedProducer"])
-        expected = dynamic["graph"]
-        require(result["fetch"]["status"] == 0 and result["fetch"]["outputs"] == [expected["producerOutput"]],
-                "signed producer prefetch did not return the reference graph")
-        require(not result["fetch"]["buildStarts"], "prefetch unexpectedly started a local build")
-        require({p: sha256(fetched / p.lstrip("/")) for p in expected["generatedDerivations"]}
-                == expected["generatedDrvSha256"], "prefetched generated derivations differ from the publisher")
-        after = set(inventory(fetched))
+        after = fetch_graph(evidence, fetched, cfg, dynamic, pubkey, before | initial, result)
         added = after - before
         (evidence / "added.paths").write_text("\n".join(sorted(added)) + "\n")
-        require(before | initial | set(expected["planOutputs"]) <= after,
-                "prefetch removed seed objects or failed to seed every plan")
-        require(not (after & forbidden_paths(dynamic))
-                and not any(Path(p).name.split("-", 1)[1].startswith("rust_") and not p.endswith(".drv")
-                            for p in after), "prefetched seed contains compiled outputs")
         result["distribution"] = distribution(evidence, baseline, fetched, worker, added, after)
         result["store"] = str(worker)
 
@@ -435,24 +446,28 @@ def prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=Non
         remove_store(fetched)
 
 
+def realize_job(evidence, root, cache, pubkey, flags, targets, reference, binaries, result, *, allow_ifd=False,
+                verify_graph=None, expect_rejection=False):
+    realized = result["realize"] = cache_only(evidence, root, Path(cache["path"]), pubkey, flags, targets, allow_ifd)
+    require(not realized["buildStarts"], "cache-only consumer unexpectedly started a local build")
+    if expect_rejection:
+        require(realized["status"] != 0, "consumer unexpectedly succeeded without the trusted key")
+        return
+    require(realized["status"] == 0, "cache-only realization failed; see realize.stderr")
+    result["identity"] = identity(root, one(realized["outputs"]), binaries)
+    require(result["identity"] == reference, "final path, reference runtime NAR hashes, or binary SHA-256s differ")
+    if verify_graph is not None:
+        verify_derivations(root, verify_graph)
+
+
 def consumer(evidence, seed, cache, pubkey, flags, targets, reference, binaries, *, allow_ifd=False,
              verify_graph=None, expect_rejection=False):
     root = evidence / "store"
 
     def action(result):
         result["cloneSeconds"] = clone_seed(seed, root)
-        realized = result["realize"] = cache_only(evidence, root, Path(cache["path"]), pubkey, flags, targets, allow_ifd)
-        require(not realized["buildStarts"], "cache-only consumer unexpectedly started a local build")
-        if expect_rejection:
-            require(realized["status"] != 0, "consumer unexpectedly succeeded without the trusted key")
-            return
-        require(realized["status"] == 0, "cache-only realization failed; see realize.stderr")
-        actual = identity(root, one(realized["outputs"]), binaries)
-        result["identity"] = actual
-        require(actual == reference, "final path, reference runtime NAR hashes, or binary SHA-256s differ")
-        if verify_graph is not None:
-            require({p: sha256(root / p.lstrip("/")) for p in verify_graph["generatedDerivations"]}
-                    == verify_graph["generatedDrvSha256"], "consumer generated derivations differ from publisher")
+        realize_job(evidence, root, cache, pubkey, flags, targets, reference, binaries, result,
+                    allow_ifd=allow_ifd, verify_graph=verify_graph, expect_rejection=expect_rejection)
 
     try:
         return stage(evidence, action)
@@ -467,12 +482,157 @@ def prefix(jobs, count, prep=None):
         return result
     measures = [j["realize"] for j in chosen]
     result.update({k: sum(j[k] for j in measures) for k in ("seconds", "requests", "bodyBytes", "uniqueNarBytes")})
-    if prep is not None:
-        result["totalSeconds"] = result["seconds"] + prep["fetch"]["seconds"] + prep["distribution"]["seconds"]
-        result["totalBytes"] = result["bodyBytes"] + prep["fetch"]["bodyBytes"] + prep["distribution"]["bytes"]
-    else:
-        result.update({"totalSeconds": result["seconds"], "totalBytes": result["bodyBytes"]})
+    prep = prep or {}
+    fetch, dist = prep.get("fetch", {}), prep.get("distribution", {})
+    result["setupSeconds"] = fetch.get("seconds", 0) + dist.get("seconds", 0)
+    result["setupBytes"] = fetch.get("bodyBytes", 0) + dist.get("bytes", 0)
+    result["setupRequests"] = fetch.get("requests", 0) + dist.get("requests", 0)
+    result["totalSeconds"] = result["seconds"] + result["setupSeconds"]
+    result["totalBytes"] = result["bodyBytes"] + result["setupBytes"]
+    result["totalRequests"] = result["requests"] + result["setupRequests"]
     return result
+
+
+def verify_publication(previous, cfg, initial):
+    """Load a selected prior publication; never use its publisher or worker stores."""
+    require(read_json(previous / "prepared.json") == cfg, "prior publication used a different prepared config")
+    require(set((previous / "base.paths").read_text().splitlines()) == initial,
+            "prior publication used a different prepared base inventory")
+    require((previous / "sources.json").read_bytes() == Path(cfg["sourceManifest"]).read_bytes(),
+            "prior publication used a different source manifest")
+    pubkey = (previous / "cache.pub").read_text().strip()
+    key_name, colon, material = pubkey.partition(":")
+    require(key_name and colon and material and len(pubkey.split()) == 1, "expected one publication public key")
+    try:
+        old = read_json(previous / "publishers.json")["dynamic"]
+        graph, reference = old["graph"], old["reference"]
+        pinned = cfg.get("references", {}).get("shared")
+        require(pinned is None or reference == pinned, "prior publication differs from the prepared reference")
+        cache = previous / "cache-dynamic-full"
+        traces = assert_publication(cache, graph, reference, key_name)
+        dynamic = {"graph": graph, "reference": reference, "reusedFrom": str(previous),
+                   "full": {"path": str(cache), "signedTraces": traces, **archive_size(cache)}}
+    except (KeyError, TypeError) as exc:
+        raise TrialError(f"invalid prior publication metadata: {exc}") from exc
+    return pubkey, dynamic
+
+
+def verify_producer(evidence, root, target, expected):
+    # A store path alone does not prove the producer derivation can resolve its
+    # build trace. Ask Nix for that exact output with no endpoint or builder.
+    out, _ = checked(evidence, "verify-producer", [
+        "nix", "build", *private(root), *COLD, *NO_IFD, "--option", "require-sigs", "true",
+        "--max-jobs", "0", "--no-link", "--print-out-paths", target,
+    ])
+    require(out == expected, "worker has the wrong producer realization")
+
+
+def signed_prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial):
+    def action(result):
+        # Only the pre-existing baseline is staged locally, just like the
+        # archive arm. Nix registers graph objects and the signed build trace
+        # directly on this worker; no assembler or database delivery.
+        result["baseCloneSeconds"] = clone_seed(base, worker)
+        after = fetch_graph(evidence, worker, cfg, dynamic, pubkey, initial, result)
+        (evidence / "added.paths").write_text("\n".join(sorted(after - initial)) + "\n")
+        result["store"] = str(worker)
+
+    return stage(evidence, action)
+
+
+def reset_worker(evidence, root, before, published_traces):
+    after = set(inventory(root))
+    require(before <= after, "worker job removed seed paths")
+    if after != before:
+        added = after - before
+        trace_ids = [STORE + Path(name).parent.name + "^" + Path(name).stem
+                     for name, output in sorted(published_traces.items()) if output in added]
+        trace_seconds = 0
+        if trace_ids:
+            _, trace_seconds = checked(evidence, "reset-traces", [
+                "nix", "store", "build-trace", "delete", "--store", uri(root), *COLD, *trace_ids,
+            ])
+        paths = evidence / "job-added.paths"
+        paths.write_text("\n".join(sorted(added)) + "\n")
+        _, seconds = checked(evidence, "reset-worker", [
+            "nix", "store", "delete", *private(root), *COLD, *NO_IFD, "--ignore-liveness",
+            "--option", "gc-keep-outputs", "false", "--option", "gc-keep-derivations", "false", "--stdin",
+        ], stdin=paths)
+        require(set(inventory(root)) == before, "worker reset did not restore seed inventory")
+        return trace_seconds + seconds
+    return 0
+
+
+def compare_provisioning(work, base, cfg, args, dynamic, pubkey, initial, summary):
+    graph, reference = dynamic["graph"], dynamic["reference"]
+    producer = graph["producerOutput"]
+    traces = dynamic["full"]["signedTraces"]
+    trace = one([name for name, path in traces.items() if path == producer])
+    # graph_roots records the producer derivation second, after its output
+    # (itself a derivation). The cache key is a modulo-output hash instead.
+    target = graph["traceDrvOutputs"][1]
+    arms = ("archive", "signed-import")
+    job_arms = (*arms, "on-demand")
+    for number in range(1, args.blocks + 1):
+        block = work / f"block-{number:02d}"
+        block.mkdir()
+        workers = {arm: block / f"worker-{arm}" for arm in job_arms}
+        preps, checks, order = {}, {}, []
+        jobs = {arm: [] for arm in job_arms}
+        seeds = {"on-demand": initial}
+
+        def check_seed(result):
+            prep_dir = block / f"prep-{arm}"
+            require(any(r["method"] == "GET" and r["status"] == 200 and r["path"] == trace and r["bodyBytes"]
+                        for r in read_json(prep_dir / "requests.json")), "signed producer trace was not fetched")
+            verify_producer(block / f"check-{arm}", worker, target, producer)
+            verify_derivations(worker, graph)
+            actual = set(inventory(worker))
+            expected = initial | set((prep_dir / "added.paths").read_text().splitlines())
+            require(actual == expected, "worker did not retain the expected graph inventory")
+            seeds[arm] = actual
+            result.update({"producerOutput": producer, "trace": trace})
+
+        def job(result):
+            evidence = block / f"job-{index:02d}-{arm}"
+            realize_job(evidence, workers[arm], dynamic["full"], pubkey, cfg["nixArgs"], ["shared"], reference,
+                        cfg["binaries"], result, verify_graph=graph)
+            require(result["realize"]["uniqueNars"] > 0, "worker job did not fetch any runtime objects")
+            # Restore seed paths and remove published runtime trace IDs without
+            # snapshotting or copying the provisioned database.
+            result["resetSeconds"] = reset_worker(evidence, workers[arm], seeds[arm], traces)
+
+        try:
+            prep_order = arms if number % 2 else arms[::-1]
+            for arm in prep_order:
+                worker = workers[arm]
+                method = prefetch if arm == "archive" else signed_prefetch
+                preps[arm] = method(block / f"prep-{arm}", worker, base, cfg, dynamic, pubkey, initial)
+                if preps[arm]["passed"]:
+                    checks[arm] = stage(block / f"check-{arm}", check_seed)
+            paired = all(arm in seeds for arm in arms) and seeds[arms[0]] == seeds[arms[1]]
+            if paired:
+                clone_seed(base, workers["on-demand"])
+                for index in range(1, args.worker_jobs + 1):
+                    offset = (number + index - 2) % len(job_arms)
+                    rotated = job_arms[offset:] + job_arms[:offset]
+                    for arm in (rotated if (number + index) % 2 == 0 else rotated[::-1]):
+                        order.append({"job": index, "arm": arm})
+                        jobs[arm].append(stage(block / f"job-{index:02d}-{arm}", job))
+                    if any(not jobs[arm][-1]["passed"] for arm in job_arms):
+                        break
+        finally:
+            for worker in workers.values():
+                remove_store(worker)
+        summary["blocks"].append({
+            "block": number, "preparation": preps, "preparationOrder": list(prep_order), "seedChecks": checks,
+            "pairedSeedInventory": paired, "order": order, "jobs": jobs,
+            "prefixes": {n: {arm: prefix(jobs[arm], n, preps.get(arm)) for arm in job_arms}
+                         for n in COUNTS if n <= args.worker_jobs},
+        })
+        save(work / "result.json", summary)
+    return all(b["pairedSeedInventory"] and all(j["passed"] == args.worker_jobs
+               for j in b["prefixes"][args.worker_jobs].values()) for b in summary["blocks"])
 
 
 def run_blocks(work, base, cfg, args, dynamic, static, pubkey, initial, summary):
@@ -534,7 +694,16 @@ def main():
                         help="equal adds the shared two-level symlink wrapper to the IFD package")
     parser.add_argument("--refresh-from", type=Path, metavar="OLD_CACHE",
                         help="also refresh the retained graph-only worker from an earlier cache run")
+    parser.add_argument("--compare-provisioning", action="store_true",
+                        help="pair graph-only archive delivery with direct signed Nix substitution; skip IFD arms")
+    parser.add_argument("--reuse-publication", type=Path, metavar="PUBLISHED_CACHE",
+                        help="for --compare-provisioning, trust a prior cache run's cache.pub and reuse its "
+                             "signed dynamic publication after checking it against the same prepared run")
     args = parser.parse_args()
+    if args.compare_provisioning and args.refresh_from:
+        parser.error("--compare-provisioning and --refresh-from are mutually exclusive")
+    if args.reuse_publication and not args.compare_provisioning:
+        parser.error("--reuse-publication requires --compare-provisioning")
     work, prepared = args.work.resolve(), args.prepared.resolve()
     base = prepared / "base"
     if min(args.blocks, args.jobs, args.cores) < 1 or work.is_relative_to(base):
@@ -560,21 +729,44 @@ def main():
                              "Job timers exclude store cloning and verification. Graph-seeded totals charge "
                              "one signed graph fetch and one incremental archive pack, loopback transfer, and install; "
                              "no remote network, publisher builds or publication in job totals."}
+    if args.compare_provisioning:
+        summary.update({"mode": "paired-provisioning", "layout": None,
+                        "comparison": "signed producer substitution followed by archive distribution vs "
+                                      "direct signed producer substitution on the worker",
+                        "accounting": f"Each block provisions one worker per arm, then realizes up to "
+                                      f"{args.worker_jobs} sequential jobs per worker. The archive charges the "
+                                      "assembler's signed graph fetch plus archive pack, transfer, and install. "
+                                      "Signed import charges just the worker's signed graph fetch. Both stage "
+                                      "the same local prepared base fixture before provisioning (including its "
+                                      "pre-existing registrations); neither publisher work, base clones, "
+                                      "verification nor per-job reset are included in prefix totals."})
     try:
-        # The key itself never sits under the evidence directory or in a command line.
-        key_name = "unit2nix-lifecycle-" + uuid4().hex
-        with tempfile.TemporaryDirectory(prefix="unit2nix-cache-key-") as tmp:
-            key = Path(tmp) / "secret"
-            with key.open("wb") as f:
-                subprocess.run(["nix", "key", "generate-secret", "--key-name", key_name], stdout=f, check=True)
-            with key.open("rb") as f:
-                pubkey = subprocess.check_output(["nix", "key", "convert-secret-to-public"], stdin=f, text=True).strip()
-            (work / "cache.pub").write_text(pubkey + "\n")
-            publishers(work, base, cfg, args, key, key_name, summary["publishers"])
-        dynamic, ifd = summary["publishers"]["dynamic"], summary["publishers"]["ifd"]
+        if args.reuse_publication:
+            pubkey, dynamic = verify_publication(args.reuse_publication.resolve(), cfg, initial)
+            summary["publishers"]["dynamic"] = dynamic
+        else:
+            # The key itself never sits under the evidence directory or in a command line.
+            key_name = "unit2nix-lifecycle-" + uuid4().hex
+            with tempfile.TemporaryDirectory(prefix="unit2nix-cache-key-") as tmp:
+                key = Path(tmp) / "secret"
+                with key.open("wb") as f:
+                    subprocess.run(["nix", "key", "generate-secret", "--key-name", key_name], stdout=f, check=True)
+                with key.open("rb") as f:
+                    pubkey = subprocess.check_output(["nix", "key", "convert-secret-to-public"],
+                                                     stdin=f, text=True).strip()
+                publishers(work, base, cfg, args, key, key_name, summary["publishers"])
+        (work / "cache.pub").write_text(pubkey + "\n")
+        dynamic = summary["publishers"]["dynamic"]
         graph = dynamic["graph"]
-        forbidden = forbidden_paths(dynamic) | {ifd["reference"]["path"], graph["producerOutput"], *graph["planOutputs"]}
+        forbidden = forbidden_paths(dynamic) | {dynamic["reference"]["path"], graph["producerOutput"], *graph["planOutputs"]}
+        if not args.compare_provisioning:
+            ifd = summary["publishers"]["ifd"]
+            forbidden.add(ifd["reference"]["path"])
         require(not initial & forbidden, "the prepared base already contains measured outputs, the producer, or plans")
+        if args.compare_provisioning:
+            passed = compare_provisioning(work, base, cfg, args, dynamic, pubkey, initial, summary)
+            summary["coverage"] = "complete" if passed else "partial"
+            return 0 if passed else 1
         cfg_flags, names = cfg["nixArgs"], cfg["binaries"]
         static = ifd["equal"] if args.layout == "equal" else ifd
         for label, cache, key_, flags, target, ref, ifd_allowed, reject in (
