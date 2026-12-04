@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Refresh paired copies of a retained worker using an archive or signed Nix imports."""
+import argparse
+from pathlib import Path
+import subprocess
+import tempfile
+from uuid import uuid4
+
+from cache import (
+    COLD, TrialError, checked, clone_seed, fetch_graph, http_metrics, inventory,
+    prefetch, publish, read_json, realize_job, remove_store, require, save, serve,
+    stage, uri, verify_derivations, verify_producer, verify_publication,
+)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("work", type=Path)
+    parser.add_argument("--previous", required=True, type=Path, help="old cache run retaining graphSeed")
+    parser.add_argument("--prepared", required=True, type=Path, help="prepared changed revision")
+    parser.add_argument("--publication", required=True, type=Path, help="signed cache run for changed revision")
+    parser.add_argument("--blocks", type=int, default=5)
+    args = parser.parse_args()
+    if args.blocks < 1:
+        parser.error("--blocks must be positive")
+    work = args.work.resolve()
+    old = read_json(args.previous / "result.json")
+    old_cfg = read_json(args.previous / "prepared.json")
+    previous = Path(old["graphSeed"])
+    base = args.prepared.resolve() / "base"
+    require(not work.is_relative_to(previous) and not work.is_relative_to(base), "WORK must be outside both stores")
+    cfg = read_json(args.prepared / "config.json")
+    require(all(cfg[k] == old_cfg[k] for k in ("workload", "apps", "binaries")), "workspace selection changed")
+    initial = set(inventory(base))
+    before = set(inventory(previous))
+    pubkey, dynamic = verify_publication(args.publication.resolve(), cfg, initial)
+    graph = dynamic["graph"]
+    old_graph = old["publishers"]["dynamic"]["graph"]
+    require(old_graph["producerOutput"] != graph["producerOutput"], "expected a changed producer")
+    verify_derivations(previous, old_graph)
+    reused = old_graph["generatedDrvSha256"].keys() & graph["generatedDrvSha256"].keys()
+    require(all(old_graph["generatedDrvSha256"][p] == graph["generatedDrvSha256"][p] for p in reused),
+            "same-path derivations changed")
+    missing = sorted(initial - before)
+    work.mkdir(parents=True)
+    roots = work / "new-base.paths"
+    roots.write_text("".join(p + "\n" for p in missing))
+    result = {"oldProducer": old_graph["producerOutput"], "newProducer": graph["producerOutput"],
+              "reusedDerivations": sorted(reused), "blocks": [],
+              "accounting": "Loopback HTTP body bytes. Refresh charges input import, signed graph fetch, and "
+                            "archive pack/transfer/install where applicable; publication, cloning and verification excluded."}
+    if missing:
+        with tempfile.TemporaryDirectory(prefix="unit2nix-refresh-key-") as tmp:
+            key = Path(tmp) / "secret"
+            key.write_bytes(subprocess.check_output([
+                "nix", "key", "generate-secret", "--key-name", "unit2nix-refresh-" + uuid4().hex,
+            ]))
+            input_pubkey = subprocess.check_output(["nix", "key", "convert-secret-to-public"],
+                                                   input=key.read_bytes()).decode().strip()
+            result["inputPublication"] = publish(work, "cache-inputs", base, key, missing)
+        (work / "inputs.pub").write_text(input_pubkey + "\n")
+
+    def import_inputs(evidence, worker):
+        if not missing:
+            return {"seconds": 0, "bodyBytes": 0, "requests": 0}
+        with serve(work / "cache-inputs") as (url, requests):
+            _, seconds = checked(evidence, "import-inputs", [
+                "nix", "copy", *COLD, "--from", url, "--to", uri(worker),
+                "--option", "require-sigs", "true", "--option", "trusted-public-keys", input_pubkey,
+                "--stdin",
+            ], stdin=roots)
+        save(evidence / "input-requests.json", requests)
+        require(initial <= set(inventory(worker)), "signed input copy did not populate revised inputs")
+        return {"seconds": seconds, **http_metrics(requests)}
+
+    def direct(evidence, worker):
+        def action(record):
+            record["baseCloneSeconds"] = clone_seed(previous, worker)
+            record["inputs"] = import_inputs(evidence, worker)
+            fetch_graph(evidence, worker, cfg, dynamic, pubkey, before | initial, record)
+        return stage(evidence, action)
+
+    arms = ("archive", "signed-import")
+    for block in range(1, args.blocks + 1):
+        directory = work / f"block-{block:02d}"
+        directory.mkdir()
+        order = arms if block % 2 else arms[::-1]
+        row = {"block": block, "order": order, "arms": {}}
+        inventories = {}
+        for arm in order:
+            worker = directory / (arm + "-store")
+            evidence = directory / arm
+            try:
+                prep = (prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=previous)
+                        if arm == "archive" else direct(evidence, worker))
+                row["arms"][arm] = {"refresh": prep}
+                if not prep["passed"]:
+                    continue
+                inventories[arm] = set(inventory(worker))
+                fetch = prep["fetch"]
+                inputs = prep.get("inputs", {})
+                dist = prep.get("distribution", {})
+                entry = row["arms"][arm]
+                entry["refreshSeconds"] = (fetch["seconds"] + prep.get("newBaseSeconds", 0)
+                                           + inputs.get("seconds", 0) + dist.get("seconds", 0))
+                entry["refreshBytes"] = fetch["bodyBytes"] + inputs.get("bodyBytes", 0) + dist.get("bytes", 0)
+                entry["refreshRequests"] = fetch["requests"] + inputs.get("requests", 0) + dist.get("requests", 0)
+
+                def deliver(record):
+                    verify_derivations(worker, old_graph)
+                    verification = directory / f"verify-{arm}"
+                    verification.mkdir()
+                    verify_producer(verification, worker, graph["traceDrvOutputs"][1], graph["producerOutput"])
+                    realize_job(directory / f"deliver-{arm}", worker, dynamic["full"], pubkey,
+                                cfg["nixArgs"], ["shared"], dynamic["reference"], cfg["binaries"],
+                                record, verify_graph=graph)
+
+                entry["delivery"] = stage(directory / f"deliver-{arm}", deliver)
+            finally:
+                remove_store(worker)
+        row["passed"] = (len(inventories) == len(arms) and inventories[arms[0]] == inventories[arms[1]]
+                         and all(row["arms"][a].get("delivery", {}).get("passed") for a in arms))
+        result["blocks"].append(row)
+        save(work / "result.json", result)
+    return not all(b["passed"] for b in result["blocks"])
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except TrialError as exc:
+        raise SystemExit(str(exc)) from exc

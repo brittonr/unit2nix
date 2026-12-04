@@ -186,3 +186,28 @@ direct import for this CI experiment to avoid distributing the worker
 database, not because of a large independent latency win over the archive.
 These data are loopback results, with shared-host contention and no new
 four-workspace coverage.
+
+### Refresh without a database archive
+
+Use the old cache with its retained `graph-seed`, the changed prepared
+revision, and that revision's signed publication:
+
+```sh
+python3 -B experiments/lifecycle/refresh.py "$work/refresh-paired" \
+  --previous "$work/cache" --prepared "$work/revision" \
+  --publication "$work/refresh" --blocks 5
+```
+
+Both arms start from the same old worker inventory. The archive arm stages
+changed inputs in the assembler and distributes the resulting delta and
+database. The signed-import arm fetches the changed inputs and graph from
+signed caches and registers them through Nix on the worker. Publisher work,
+base clones, and verification are outside the refresh timer.
+
+Five paired two-workspace refreshes passed inventory equality, offline
+producer resolution, and exact cache-only delivery. Both retained 48
+unchanged derivations. Direct import cut the median refresh payload from
+1,712,229 to 302,984 bytes (82% fewer) while increasing HTTP requests from
+12 to 20. The median paired saving was 0.23 s (mean 0.25 s, SE 0.33 s).
+This establishes a byte reduction, not a reliable latency win on loopback
+or a WAN result.
