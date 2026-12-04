@@ -1,0 +1,11 @@
+[package]
+name = "app-a"
+version = "0.1.0"
+edition = "2021"
+description = "Planner fixture A"
+
+[dependencies]
+shared = { path = "../shared" }
+
+[features]
+shout = []
