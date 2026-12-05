@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pair cold checkout-to-runnable and independent warm Bat edits: unit2nix vs Crane."""
+"""Compare four Rust build routes on cold and independent warm Bat revisions."""
 
 import argparse
 import difflib
@@ -17,13 +17,16 @@ import time
 import tomllib
 from types import SimpleNamespace
 
+from comparator_plans import prepare as prepare_plans
 from trial_inputs import boundary, name
 
 HERE = Path(__file__).resolve().parent
 lifecycle = SimpleNamespace(**runpy.run_path(str(HERE.parent / "lifecycle/run.py")))
 measure = SimpleNamespace(**runpy.run_path(str(HERE.parent / "rebuild-comparison/measure.py")))
-ROUTES = ("unit", "crane")
+ROUTES = ("unit", "crane", "crate", "cargo")
+GENERATORS = ("crate", "cargo")
 MODES = ("cold", "source-edit", "dependency-update")
+TRIAL_MODES = ("cold", "cold-existing-plan", *MODES[1:])
 BAT_REV = "908b1f22d1a45f93ac5400b3017df11e459d3013"
 BAT_NAR = "sha256-B22j2UvDj1d6Jdst/PtMAu2Z9ISz+JNiphQyjZNzX+Y="
 BAT_VERSION = "0.26.1"
@@ -58,9 +61,15 @@ def stage_args(checkout):
     return ["--mode", "nar", "--name", SOURCE_NAME, str(checkout)]
 
 
-def nix_args(snapshot, source, crane, adapter, jobs):
-    return ["--impure", "-f", str(adapter), "--argstr", "snapshot", snapshot,
-            "--argstr", "source", source, "--argstr", "craneSrc", crane, "--arg", "compileJobs", str(jobs)]
+def nix_args(config, source, jobs, route, *, generated=None, plan_file=None):
+    comparator = route in GENERATORS
+    args = ["--impure", "-f", config["comparatorAdapter" if comparator else "adapter"],
+            "--argstr", "snapshot", config["snapshot"], "--argstr", "source", source]
+    if comparator:
+        return args + ["--argstr", "cargo2nixSrc", config["cargo2nixSource"],
+                       "--argstr", "generated", str(generated)]
+    args += ["--argstr", "craneSrc", config["craneSource"], "--arg", "compileJobs", str(jobs)]
+    return args + (["--argstr", "planFile", str(plan_file)] if plan_file else [])
 
 
 def ifd(enabled):
@@ -145,46 +154,50 @@ def behavior(evidence, root, output, mode):
     return {"version": version, "help": help_text, "plain": plain}
 
 
-def preflight(prep, args, snapshot, crane, adapter, paths):
+def preflight(prep, args, config, paths, plans):
     refs = {}
     for mode, checkout in paths.items():
         dest = prep / f"preflight-{mode}"
         dest.mkdir()
         staged, _ = lifecycle.logged(dest, "stage", "store", "add", *stage_args(checkout))
         staged = measure.store_path(staged)
-        flags = nix_args(snapshot, staged, crane, adapter, args.jobs)
+        lock = tomllib.loads((checkout / "Cargo.lock").read_text())["package"]
         info = refs[mode] = {"stagedSource": staged, "routes": {}}
         for route in ROUTES:
             evidence = dest / route
             evidence.mkdir()
-            output, seconds = lifecycle.logged(evidence, "build", "build", *lifecycle.LOCAL,
-                                                *ifd(route == "unit"), *lifecycle.build_flags(args), *flags, route)
+            flags = nix_args(config, staged, args.jobs, route, generated=plans[mode].get(route))
+            settings = [*lifecycle.LOCAL, *ifd(route == "unit"), *lifecycle.build_flags(args)]
+            output, seconds = lifecycle.logged(evidence, "build", "build", *settings, *flags, route)
             output = measure.store_path(output)
-            info["routes"][route] = {"seconds": seconds, "identity": lifecycle.identity(Path("/"), output, ("bat",)),
-                                     "behavior": behavior(evidence, Path("/"), output, mode)}
-        if info["routes"]["unit"]["behavior"] != info["routes"]["crane"]["behavior"]:
+            ref = info["routes"][route] = {"seconds": seconds, "identity": lifecycle.identity(Path("/"), output, ("bat",)),
+                                           "behavior": behavior(evidence, Path("/"), output, mode)}
+            attrs = (route, *{"unit": ("plan",), "crane": ("craneDeps",)}.get(route, ()))
+            roots = ref["derivations"] = {a: measure.store_path(lifecycle.logged(
+                evidence, f"eval-{a}", "eval", *ifd(route == "unit"), *flags, "--raw", f"{a}.drvPath")[0]) for a in attrs}
+            graph_text, _ = lifecycle.logged(evidence, "graph", "derivation", "show", "--recursive",
+                                             *ifd(route == "unit"), *flags, *attrs)
+            graph = json.loads(graph_text)["derivations"]
+            lifecycle.save(evidence / "graph.json", graph)
+            paths_needed, deferred, blocked, measured, crates = boundary(graph, roots, lock, staged)
+            if deferred:
+                resolved, _ = lifecycle.logged(evidence, "resolve-boundary", "build", *OFFLINE, "--max-jobs", "0",
+                                               "--no-link", "--print-out-paths", *deferred)
+                paths_needed.update(map(measure.store_path, resolved.splitlines()))
+            ref.update(frontier=sorted(paths_needed), blocked=sorted(blocked | {output}), scheduledDrvs=sorted(measured),
+                       crateDrvs=sorted(crates), lockedPackages=len(lock))
+            if mode == "cold" and route == "unit":
+                plan, _ = lifecycle.logged(evidence, "build-plan", "build", *settings, *flags, "plan")
+                shutil.copyfile(measure.store_path(plan), prep / "unit-plan.json")
+        if any(r["behavior"] != info["routes"]["unit"]["behavior"] for r in info["routes"].values()):
             raise ValueError(f"cross-route Bat behavior differs for {mode}; see {dest}")
-        attrs = (*ROUTES, "plan", "craneDeps")
-        roots = info["derivations"] = {a: measure.store_path(lifecycle.logged(
-            dest, f"eval-{a}", "eval", *ifd(a == "unit"), *flags, "--raw", f"{a}.drvPath")[0]) for a in attrs}
-        graph_text, _ = lifecycle.logged(dest, "graph", "derivation", "show", "--recursive", *ifd(True), *flags, *attrs)
-        graph = json.loads(graph_text)["derivations"]
-        lifecycle.save(dest / "graph.json", graph)
-        lock = tomllib.loads((checkout / "Cargo.lock").read_text())["package"]
-        paths_needed, deferred, blocked, measured, crates = boundary(graph, roots, lock, staged)
-        if deferred:
-            output, _ = lifecycle.logged(dest, "resolve-boundary", "build", *OFFLINE, "--max-jobs", "0",
-                                         "--no-link", "--print-out-paths", *deferred)
-            paths_needed.update(map(measure.store_path, output.splitlines()))
-        blocked.update(r["identity"]["path"] for r in info["routes"].values())
-        info.update(frontier=sorted(paths_needed), blocked=sorted(blocked), scheduledDrvs=sorted(measured),
-                    crateDrvs=sorted(crates), lockedPackages=len(lock))
         lifecycle.save(dest / "reference.json", info)
 
     base, src, dep = (refs[m] for m in MODES)
-    if base["derivations"]["craneDeps"] != src["derivations"]["craneDeps"]:
+    dep_layers = [r["routes"]["crane"]["derivations"]["craneDeps"] for r in (base, src, dep)]
+    if dep_layers[0] != dep_layers[1]:
         raise ValueError("source-only edit changed Crane's dependency derivation")
-    if base["derivations"]["craneDeps"] == dep["derivations"]["craneDeps"]:
+    if dep_layers[0] == dep_layers[2]:
         raise ValueError("dependency update did not invalidate Crane's dependency derivation")
     if base["routes"]["unit"]["behavior"] != dep["routes"]["unit"]["behavior"]:
         raise ValueError("dependency-only update unexpectedly changed the behavior probes")
@@ -236,8 +249,8 @@ def cargo_compiles(evidence, build_offset):
                        "seconds": build_offset + record["seconds"]}
 
 
-def check_activity(evidence, mode, route, refs, result):
-    ref, base = refs[mode], refs["cold"]
+def check_activity(evidence, mode, route, ref, base, result):
+    cold = mode in TRIAL_MODES[:2]
     roots = ref["derivations"]
     offset = result["buildLogOffsetSeconds"]
     starts = result["buildStarts"] = list(measure.build_starts(evidence))
@@ -249,24 +262,23 @@ def check_activity(evidence, mode, route, refs, result):
     if roots[route] not in built:
         raise ValueError(f"did not build the expected {route} output")
 
-    if route == "unit":
-        if roots["plan"] not in built or {roots["crane"], roots["craneDeps"]} & built:
-            raise ValueError("expected IFD planning and no Crane builds")
-        crate_drvs = set(ref["crateDrvs"]) | {roots["unit"]}
+    if route != "crane":
+        if route == "unit" and (roots["plan"] in built) != (mode != "cold-existing-plan"):
+            raise ValueError("unit2nix IFD activity disagrees with the selected plan mode")
+        crate_drvs = set(ref["crateDrvs"])
         crate_events = [event for event in starts if event["drvPath"] in crate_drvs]
         rebuilt = built & crate_drvs
-        if mode == "cold" and not set(ref["crateDrvs"]) <= built:
-            raise ValueError("cold unit2nix trial did not build all planned crate derivations")
-        if mode != "cold" and rebuilt & set(base["crateDrvs"]):
-            raise ValueError("warm unit2nix trial rebuilt an unchanged dependency derivation")
-        if mode == "source-edit" and rebuilt != {roots["unit"]}:
-            raise ValueError("unit2nix rebuilt more than Bat for a source-only edit")
-        if mode == "dependency-update" and not any(name(p) == f"rust_{DEP}-{NEW}" for p in rebuilt):
-            raise ValueError(f"unit2nix did not compile updated {DEP} {NEW}")
+        if not crate_events or (cold and not crate_drvs <= built):
+            raise ValueError(f"{route} did not build all expected cold crates or had no crate activity")
+        if not cold and rebuilt & set(base["crateDrvs"]):
+            raise ValueError(f"{route} rebuilt an unchanged crate derivation")
+        if mode == "source-edit" and route == "unit" and rebuilt != {roots["unit"]}:
+            raise ValueError(f"{route} rebuilt more than Bat for a source-only edit: {sorted(rebuilt)}")
+        if mode == "dependency-update" and not any(name(p).endswith(f"{DEP}-{NEW}") for p in rebuilt):
+            raise ValueError(f"{route} did not compile updated {DEP} {NEW}")
+        result["crateBuilds"] = sorted(rebuilt)
         result["firstCrateSeconds"] = crate_events[0]["seconds"]
     else:
-        if roots["plan"] in built or built & set(ref["crateDrvs"]):
-            raise ValueError("unexpected unit2nix work in Crane trial")
         if (roots["craneDeps"] in built) != (mode != "source-edit"):
             raise ValueError("Crane dependency-layer activity disagrees with the revision")
         compiles = result["cargoCompiles"] = list(cargo_compiles(evidence, offset))
@@ -282,11 +294,14 @@ def check_activity(evidence, mode, route, refs, result):
         result["firstCrateSeconds"] = min(c["seconds"] for c in [*deps, *app])
 
 
-def trial(evidence, mode, route, args, config, checkout, seed, refs, additions, forbidden):
+def trial(evidence, mode, route, args, config, checkout, seed, refs, additions, forbidden, planner):
     evidence.mkdir()
     root = evidence / "store"
     root.mkdir()
     result = {"route": route, "mode": mode, "passed": False}
+    revision = "cold" if mode == "cold-existing-plan" else mode
+    ref = refs[revision]["routes"][route]
+    replay = mode == "cold-existing-plan"
     try:
         measure.clone_store(seed, root)
         copy_inputs(evidence, root, additions)
@@ -301,11 +316,26 @@ def trial(evidence, mode, route, args, config, checkout, seed, refs, additions, 
         source = measure.store_path(command_output(evidence, "stage", measure.NIX + [
             "store", "add", *offline_store(root), *source_args], env=measure.ENV))
         result["stagingSeconds"] = time.monotonic() - start
-        if source != refs[mode]["stagedSource"]:
+        if source != refs[revision]["stagedSource"]:
             raise ValueError("staged source differs from preflight")
         result["source"] = source
-        flags = nix_args(config["snapshot"], source, config["craneSource"], config["adapter"], args.jobs)
-        cmd = measure.NIX + ["build", *offline_store(root), *ifd(route == "unit"), "-L",
+        generated = None
+        result["externalPlanningSeconds"] = 0
+        if route in GENERATORS:
+            expected_plan = planner.plans[revision][route]
+            if mode in ("cold", "dependency-update"):
+                plan_start = time.monotonic()
+                generated = planner.generate(route, checkout, evidence / "generated-plan")
+                result["externalPlanningSeconds"] = time.monotonic() - plan_start
+                actual = {p.name: p.read_bytes() for p in generated.iterdir()}
+                expected = {p.name: p.read_bytes() for p in expected_plan.iterdir()}
+                if actual != expected:
+                    raise ValueError(f"{route} regenerated plan differs from preflight")
+            else:
+                generated = expected_plan
+        flags = nix_args(config, source, args.jobs, route, generated=generated,
+                         plan_file=config["existingUnitPlan"] if replay and route == "unit" else None)
+        cmd = measure.NIX + ["build", *offline_store(root), *ifd(route == "unit" and not replay), "-L",
                              *lifecycle.build_flags(args), "--log-format", "internal-json", *flags, route]
         lifecycle.save(evidence / "build.command.json", cmd)
         build_offset = time.monotonic() - start
@@ -316,13 +346,12 @@ def trial(evidence, mode, route, args, config, checkout, seed, refs, additions, 
             raise RuntimeError(f"Nix build exited {status}; see events.jsonl")
         out = measure.store_path((evidence / "output.paths").read_text())
         result["identity"] = lifecycle.identity(root, out, ("bat",))
-        expected = refs[mode]["routes"][route]
-        if result["identity"] != expected["identity"]:
+        if result["identity"] != ref["identity"]:
             raise ValueError("output store path, binary SHA-256, or runtime NAR hashes differ from preflight")
-        result["behavior"] = behavior(evidence, root, out, mode)
-        if result["behavior"] != expected["behavior"]:
+        result["behavior"] = behavior(evidence, root, out, revision)
+        if result["behavior"] != ref["behavior"]:
             raise ValueError("runtime behavior differs from preflight")
-        check_activity(evidence, mode, route, refs, result)
+        check_activity(evidence, mode, route, ref, refs["cold"]["routes"][route], result)
         result["passed"] = True
     except ERRORS as exc:
         result["error"] = str(exc)
@@ -339,32 +368,37 @@ def run(work, args, report):
     revision, snapshot = lifecycle.frozen(prep, None)
     adapter = prep / "default.nix"
     shutil.copyfile(HERE / "default.nix", adapter)
+    comparator = prep / "comparators.nix"
+    shutil.copyfile(HERE / comparator.name, comparator)
     crane_text, _ = lifecycle.logged(prep, "prefetch-crane", "flake", "prefetch", "--json", CRANE)
     crane = measure.store_path(json.loads(crane_text)["storePath"])
     pin, checkouts_by_mode, delta = checkouts(prep, args, snapshot)
+    planner = prepare_plans(prep, snapshot, lifecycle.build_flags(args), checkouts_by_mode)
     config = {"checkoutRevision": revision, "snapshot": snapshot, "adapter": str(adapter), "cranePin": CRANE,
+              "comparatorAdapter": str(comparator), "cargo2nixSource": planner.cargo2nix_src,
+              "existingUnitPlan": str(prep / "unit-plan.json"),
               "craneSource": crane, "batRevision": BAT_REV, "batVersion": BAT_VERSION, "batNarHash": BAT_NAR,
               "batSource": pin, "dependencyChange": delta}
     report["config"] = config
-    refs = preflight(prep, args, snapshot, crane, adapter, checkouts_by_mode)
+    refs = preflight(prep, args, config, checkouts_by_mode, planner.plans)
     report["references"] = refs
 
     text, _ = lifecycle.logged(prep, "flake-inputs", "flake", "archive", "--json", f"path:{snapshot}")
-    pins = {*lifecycle.flake_paths(json.loads(text)), snapshot, crane}
-    base_frontier = set(refs["cold"]["frontier"])
-    additions = {m: set(refs[m]["frontier"]) - base_frontier for m in MODES}
-    if additions["source-edit"]:
-        raise ValueError(f"source edit unexpectedly required new bootstrap inputs: {sorted(additions['source-edit'])}")
-    if not additions["dependency-update"] or any(
-        name(path) not in (f"{DEP}-{NEW}.tar.gz", f"cargo-src-{DEP}-{NEW}") for path in additions["dependency-update"]
-    ):
-        raise ValueError(f"dependency update did not add just the pinned crate archives: {sorted(additions['dependency-update'])}")
+    pins = {*lifecycle.flake_paths(json.loads(text)), snapshot, crane, *planner.pins}
+    base_frontier = set().union(*(r["frontier"] for r in refs["cold"]["routes"].values()))
+    additions = {(m, r): set(refs[m]["routes"][r]["frontier"]) - base_frontier for m in MODES for r in ROUTES}
+    for route in ROUTES:
+        if additions["source-edit", route]:
+            raise ValueError(f"{route} source edit required new bootstrap inputs: {sorted(additions['source-edit', route])}")
+        extra = additions["dependency-update", route]
+        if not extra or any(f"{DEP}-{NEW}" not in name(p) for p in extra):
+            raise ValueError(f"{route} dependency update added unexpected inputs: {sorted(extra)}")
 
     seed = prep / "seed-store"
     copy_inputs(prep, seed, base_frontier | pins)
     cold_inventory = inventory(seed)
     (prep / "seed.paths").write_text("\n".join(sorted(cold_inventory)) + "\n")
-    forbidden = set().union(*(ref["blocked"] for ref in refs.values()))
+    forbidden = set().union(*(r["blocked"] for ref in refs.values() for r in ref["routes"].values()))
     if leak := cold_inventory & forbidden:
         raise ValueError(f"cold seed contains preflight artifacts: {sorted(leak)}")
     lifecycle.save(work / "results.json", report)
@@ -372,12 +406,15 @@ def run(work, args, report):
     for block in range(1, args.blocks + 1):
         dest = work / f"block-{block:02d}"
         dest.mkdir()
-        row = {"block": block, "trials": [], "craneMinusUnitSeconds": {}}
+        row = {"block": block, "trials": [], "competitorMinusUnitSeconds": {}}
         report["blocks"].append(row)
         warmed = {}
         try:
-            for count, mode in enumerate(MODES):
-                order = ROUTES if (block + count) % 2 else ROUTES[::-1]
+            for count, mode in enumerate(TRIAL_MODES):
+                cold = mode in TRIAL_MODES[:2]
+                revision = "cold" if mode == "cold-existing-plan" else mode
+                shift = (block - 1 + count) % len(ROUTES)
+                order = ROUTES[shift:] + ROUTES[:shift]
                 passed = {}
                 for route in order:
                     evidence = dest / f"{mode}-{route}"
@@ -387,34 +424,42 @@ def run(work, args, report):
                     try:
                         # The two edits are independent clones of the same
                         # successful base trial, never warmed from each other.
-                        denied = forbidden if mode == "cold" else forbidden - set(refs["cold"]["blocked"])
-                        record = trial(evidence, mode, route, args, config, checkouts_by_mode[mode],
-                                       seed if mode == "cold" else warmed[route], refs, additions[mode], denied)
+                        denied = forbidden if cold else forbidden - set(refs["cold"]["routes"][route]["blocked"])
+                        if not cold and route not in warmed:
+                            continue
+                        record = trial(evidence, mode, route, args, config, checkouts_by_mode[revision],
+                                       seed if cold else warmed[route], refs, additions[revision, route], denied, planner)
                         row["trials"].append(record)
                         lifecycle.save(work / "results.json", report)
                         if record["passed"]:
                             passed[route] = record["seconds"]
+                        elif mode == "cold":
+                            remove_store(warmed.pop(route))
                     finally:
                         if mode != "cold":
                             remove_store(root)
-                if set(passed) == set(ROUTES):
-                    row["craneMinusUnitSeconds"][mode] = passed["crane"] - passed["unit"]
-                    lifecycle.save(work / "results.json", report)
-                elif mode == "cold":
-                    raise RuntimeError(f"cannot warm from a failed cold pair; see {dest}")
+                row["competitorMinusUnitSeconds"][mode] = {
+                    r: passed[r] - passed["unit"] for r in ROUTES[1:] if r in passed and "unit" in passed
+                }
+                lifecycle.save(work / "results.json", report)
         finally:
             for root in warmed.values():
                 remove_store(root)
     report["summary"] = {}
-    for mode in MODES:
-        paired = [b for b in report["blocks"] if mode in b["craneMinusUnitSeconds"]]
-        samples = {r: [t for b in paired for t in b["trials"] if t["mode"] == mode and t["route"] == r] for r in ROUTES}
-        report["summary"][mode] = {"passingPairs": len(paired),
-                                   "medianCraneMinusUnitSeconds": median(b["craneMinusUnitSeconds"][mode] for b in paired) if paired else None,
-                                   "routes": {r: {"medianSeconds": median(t["seconds"] for t in trials),
-                                                  "medianFirstCrateSeconds": median(t["firstCrateSeconds"] for t in trials)}
-                                              for r, trials in samples.items() if trials}}
-    report["passed"] = all(row["passingPairs"] == args.blocks for row in report["summary"].values())
+    for mode in TRIAL_MODES:
+        samples = {r: [t for b in report["blocks"] for t in b["trials"]
+                       if t["mode"] == mode and t["route"] == r and t["passed"]] for r in ROUTES}
+        pairs = {r: [d[r] for b in report["blocks"] if r in (d := b["competitorMinusUnitSeconds"][mode])]
+                 for r in ROUTES[1:]}
+        report["summary"][mode] = {
+            "paired": {r: {"n": len(d), "medianSeconds": median(d) if d else None, "seconds": d}
+                       for r, d in pairs.items()},
+            "routes": {r: ({"n": len(ts), "medianSeconds": median(t["seconds"] for t in ts),
+                            "medianExternalPlanningSeconds": median(t["externalPlanningSeconds"] for t in ts),
+                            "medianFirstCrateSeconds": median(t["firstCrateSeconds"] for t in ts)} if ts else {"n": 0})
+                       for r, ts in samples.items()},
+        }
+    report["passed"] = all(s["n"] == args.blocks for mode in report["summary"].values() for s in mode["routes"].values())
 
 
 def main():
@@ -437,10 +482,10 @@ def main():
     work.mkdir(parents=True)
     report = {"passed": False, "requestedBlocks": args.blocks, "blocks": [], "jobs": args.jobs, "cores": args.cores,
               "nixVersion": nix_version, "host": platform.uname()._asdict(), "cpuAffinity": sorted(os.sched_getaffinity(0)),
-              "timing": {"total": "local pinned checkout store import through successful Nix output; includes evaluation, IFD, and builds",
+              "timing": {"total": "local pinned checkout store import through successful Nix output; includes plan generation when needed, evaluation and builds",
                          "excluded": ["network acquisition", "shared tool bootstrap", "preflight", "edit and lock preparation",
                                       "seed cloning and source frontier import", "identity and behavior verification"],
-                         "firstCrate": {"unit": "first crate derivation actBuild start (including Bat)",
+                         "firstCrate": {"unit/crate/cargo": "first crate derivation actBuild start (including Bat)",
                                         "crane": "first Cargo Compiling line in either Crane build"}}}
     try:
         run(work, args, report)

@@ -19,6 +19,11 @@ def absolute(path):
 def outputs(drv):
     return {absolute(out["path"]) for out in drv["outputs"].values() if out.get("path")}
 
+def compiled(path):
+    label = name(path)
+    return label.startswith(("rust_", "crate-")) and not label.endswith((".crate", ".tar.gz"))
+
+
 
 def boundary(graph, roots, locked, staged):
     """Stop at bootstrap outputs or fixed source archives, not vendor assembly.
@@ -30,13 +35,14 @@ def boundary(graph, roots, locked, staged):
     app_drvs = {Path(path).name for path in roots.values()}
     # Crane synthesizes its dependency-only source as a runCommand. Find it
     # through the actual `src` input instead of depending on its display name.
-    deps = graph[Path(roots["craneDeps"]).name]
-    env = deps.get("env", {})
-    dummy = env.get("src") or json.loads(env.get("__json", "{}")).get("src")
-    dummy_drvs = {key for key in deps["inputs"]["drvs"] if dummy in outputs(graph[key])}
-    if len(dummy_drvs) != 1:
-        raise ValueError("could not identify Crane's dummy source derivation")
-    app_drvs.update(dummy_drvs)
+    if "craneDeps" in roots:
+        deps = graph[Path(roots["craneDeps"]).name]
+        env = deps.get("env", {})
+        dummy = env.get("src") or json.loads(env.get("__json", "{}")).get("src")
+        dummy_drvs = {key for key in deps["inputs"]["drvs"] if dummy in outputs(graph[key])}
+        if len(dummy_drvs) != 1:
+            raise ValueError("could not identify Crane's dummy source derivation")
+        app_drvs.update(dummy_drvs)
 
     built, crates = set(), set()
     frontier = defaultdict(set)
@@ -46,11 +52,11 @@ def boundary(graph, roots, locked, staged):
         if key in built:
             continue
         built.add(key)
+        if compiled(key):
+            crates.add(absolute(key))
         for dep, need in graph[key]["inputs"]["drvs"].items():
             label = name(dep)
-            if label.startswith("rust_"):
-                crates.add(absolute(dep))
-            if (dep in app_drvs or label.startswith("rust_") or label in VENDOR_AGGREGATES
+            if (dep in app_drvs or compiled(dep) or label in VENDOR_AGGREGATES
                     or label in locked_names or label.removeprefix("cargo-package-") in locked_names):
                 pending.append(dep)
             else:

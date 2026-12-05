@@ -1,5 +1,5 @@
 # Paired builds of the same pinned bat checkout (or an edited copy of it).
-{ snapshot, source, craneSrc, compileJobs }:
+{ snapshot, source, craneSrc, compileJobs, planFile ? null }:
 let
   system = "x86_64-linux";
   frozen = builtins.getFlake ("path:" + snapshot);
@@ -20,7 +20,7 @@ let
   };
   unitWorkspace = import (frozen.outPath + "/lib/build-from-unit-graph.nix") {
     inherit pkgs src;
-    resolvedJson = plan;
+    resolvedJson = if planFile == null then plan else /. + planFile;
     skipStalenessCheck = true;
     # libgit2-sys and libz-sys are already configured by nixpkgs. Force the
     # same system Oniguruma in both routes rather than letting onig_sys vendor it.
