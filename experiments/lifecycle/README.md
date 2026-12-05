@@ -215,24 +215,52 @@ or a WAN result.
 ### Bundle signed cache objects into one transfer
 
 Add `--bundle --delay-ms 0 --delay-ms 25 --delay-ms 100` to the
-refresh command to compare three transports within each block. The bundle
-is prepacked from a successful discovery import against the exact old worker
-inventory. It preserves the original NARs, narinfo and signed build trace;
-it contains no store database or compiled outputs. After downloading it,
-Nix imports through worker-local HTTP with the same trusted keys and
-signature checks. A missing object is a failed trial, not an origin fallback.
-Discovery and bundle publication are outside the refresh timer; the download,
-unpack and local import are included.
+refresh command to compare archive, direct import, first-use bundle and
+reused bundle within each block. Bundle assembly walks the published narinfo
+reference closure and includes the signed producer trace. It does not need
+a discovery refresh. The bundle is keyed to the old inventory and both
+producer identities; a worker rechecks the key and archive digest before
+locally importing the original signed objects. No store database or
+compiled outputs are bundled. If the bundle cannot be used, the worker
+checks the old producer, discards any partial trial registrations by cloning
+the preserved seed, and retries through direct signed import.
+
+First use charges manifest assembly and packing. Both bundle arms charge
+admission, download, unpack and import. `runnableSeconds` adds cache-only
+runtime realization; publication, seed clone and identity verification are
+outside the timer.
 
 Each delay profile injects a fixed pause before each origin HTTP response;
 requests can overlap. It is not an RTT or bandwidth model. The archive arm
 also uses the delay for the assembler's graph requests. Runtime delivery is
 verified separately without injected delay.
 
-In Lattice run `0` (`unit2nix-refresh-bundle`), all 27 arms passed exact
+In the earlier discovery-based Lattice run `0` (`unit2nix-refresh-bundle`), all 27 arms passed exact
 inventory and runtime checks (three blocks at each delay). The bundle used
 one origin request and 305,798 bytes versus 20 requests and 302,984 bytes
 for direct import. Its median paired saving over direct import was 0.00 s,
 0.46 s, and 1.44 s at the 0, 25, and 100 ms response delays, respectively.
 The bundle is an opt-in experiment for a known seed inventory, not a general
 replacement for direct substitution.
+
+### Metadata bundle on two hosts
+
+The metadata walk selected the same 15 cache objects as the discovery-based
+bundle for the two-workspace fixture. Lattice workflow
+`unit2nix-metadata-two-host`, run `1`, used an SSH-forwarded HTTP origin on
+aspen1 and a worker on britton-desktop. All 20 trials passed without fallback.
+Median time to runnable output was 4.59 s for direct import, 4.86 s for
+first use, and 4.25 s for reuse. First use includes fresh assembly, packing,
+and staging the bundle at the origin. It saved a median 0.40 s within pairs,
+but lost two of five pairs; reuse also lost two. Keep bundling opt-in: the
+one-request refresh is reproducible, but this link did not establish a
+stable latency win.
+
+Lattice `unit2nix-metadata-fault-retry`, run `0` in a separate database,
+verified stale seed, truncated archive, and omitted signed producer trace.
+In each case the old producer resolved offline and direct signed fallback
+delivered the exact new runtime. The missing trace left partial registrations;
+restoring the original seed before retry also restored exact inventory parity.
+The attempted ChaosControl VM extension stopped at a boot watchdog before
+workload assertions. The recovery results here are host evidence, not VM
+or replay evidence.

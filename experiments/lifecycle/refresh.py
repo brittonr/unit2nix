@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 from zipfile import BadZipFile
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ from cache import (
     prefetch, publish, read_json, realize_job, remove_store, require, response_delay, save, serve,
     stage, uri, verify_derivations, verify_producer, verify_publication,
 )
-from cache_bundle import fetch_bundle, pack_bundle
+from cache_bundle import fetch_bundle, pack_bundle, seed_key
 
 
 def main():
@@ -22,7 +23,7 @@ def main():
     parser.add_argument("--prepared", required=True, type=Path, help="prepared changed revision")
     parser.add_argument("--publication", required=True, type=Path, help="signed cache run for changed revision")
     parser.add_argument("--blocks", type=int, default=5)
-    parser.add_argument("--bundle", action="store_true", help="also test a prepacked cache delta for this seed")
+    parser.add_argument("--bundle", action="store_true", help="test first-use and reused metadata bundles")
     parser.add_argument("--delay-ms", type=int, action="append", help="per-origin-response delay; repeat for paired profiles")
     args = parser.parse_args()
     if args.blocks < 1:
@@ -82,40 +83,71 @@ def main():
         require(initial <= set(inventory(worker)), "signed input copy did not populate revised inputs")
         return {"seconds": seconds, **http_metrics(requests)}
 
-    def direct(evidence, worker, bundled=False):
+    old_producer, new_producer = old_graph["producerOutput"], graph["producerOutput"]
+
+    def prepare_bundle(depot):
+        start = time.monotonic()
+        trace = next(path for path, output in dynamic["full"]["signedTraces"].items() if output == new_producer)
+        sources = [("graph", Path(dynamic["full"]["path"]), [new_producer, *graph["planOutputs"]],
+                    before | initial, [trace])]
+        if missing:
+            sources.append(("inputs", input_cache, missing, before, []))
+        members, packed = pack_bundle(depot, sources)
+        packed["seedKey"] = seed_key(before, old_producer, new_producer)
+        packed["seconds"] = time.monotonic() - start
+        return depot, members, packed
+
+    def direct(evidence, worker, arm):
+        def realize(record, logs, inputs, publication):
+            record["inputs"] = import_inputs(logs, worker, inputs)
+            fetch_graph(logs, worker, cfg, publication, pubkey, before | initial, record)
+
         def action(record):
             record["baseCloneSeconds"] = clone_seed(previous, worker)
-            inputs, publication = input_cache, dynamic
-            if bundled:
+            if arm != "signed-import":
+                start = time.monotonic()
+                trial = evidence / "bundle-attempt"
+                trial.mkdir()
                 try:
-                    record["bundle"] = fetch_bundle(depot, evidence, members, packed["bytes"])
-                except BadZipFile as exc:
-                    raise TrialError(f"invalid cache bundle: {exc}") from exc
-                inputs = evidence / "inputs"
-                publication = {**dynamic, "full": {**dynamic["full"], "path": str(evidence / "graph")}}
-            token = response_delay.set(0) if bundled else None
-            try:
-                record["inputs"] = import_inputs(evidence, worker, inputs)
-                fetch_graph(evidence, worker, cfg, publication, pubkey, before | initial, record)
-            finally:
-                if token is not None:
-                    response_delay.reset(token)
+                    if arm == "bundle-reuse" and reused_bundle is None:
+                        raise TrialError(result["bundleUnavailable"])
+                    depot, members, packed = (prepare_bundle(evidence / "bundle-depot")
+                                              if arm == "bundle-first" else reused_bundle)
+                    admission = time.monotonic()
+                    require(seed_key(inventory(worker), old_producer, new_producer) == packed["seedKey"],
+                            "bundle seed inventory does not match")
+                    record["admissionSeconds"] = time.monotonic() - admission
+                    record["bundle"] = fetch_bundle(depot, trial, members, packed)
+                    record["packSeconds"] = packed["seconds"] if arm == "bundle-first" else 0
+                    publication = {**dynamic, "full": {**dynamic["full"], "path": str(trial / "graph")}}
+                    token = response_delay.set(0)
+                    try:
+                        realize(record, trial, trial / "inputs", publication)
+                    finally:
+                        response_delay.reset(token)
+                    return
+                except (BadZipFile, TrialError, OSError, subprocess.SubprocessError) as exc:
+                    record["fallback"] = {"reason": str(exc), "attemptSeconds": time.monotonic() - start}
+                    verify_producer(trial, worker, old_graph["traceDrvOutputs"][1], old_producer)
+                    # A failed substitution can register harmless extra objects.
+                    # Retry from the original inventory, not from partial state.
+                    if set(inventory(worker)) != before:
+                        remove_store(worker)
+                        record["fallback"]["resetSeconds"] = clone_seed(previous, worker)
+                    record["fallback"]["attemptSeconds"] = time.monotonic() - start
+            realize(record, evidence, input_cache, dynamic)
         return stage(evidence, action)
 
-    arms = ("archive", "signed-import", "bundle") if args.bundle else ("archive", "signed-import")
+    arms = ("archive", "signed-import", "bundle-first", "bundle-reuse") if args.bundle else ("archive", "signed-import")
     if args.bundle:
-        discovery, worker = work / "discovery", work / "discovery-store"
         try:
-            discovered = direct(discovery, worker)
-            require(discovered["passed"], f"bundle discovery failed: {discovered.get('error')}")
-            depot = work / "bundle-depot"
-            sources = [("graph", Path(dynamic["full"]["path"]), discovery / "requests.json")]
-            if missing:
-                sources.append(("inputs", input_cache, discovery / "input-requests.json"))
-            members, packed = pack_bundle(depot, sources)
-            result["bundle"] = {**packed, "inventoryBound": True, "manifest": members}
-        finally:
-            remove_store(worker)
+            reused_bundle = prepare_bundle(work / "bundle-depot")
+        except (TrialError, OSError) as exc:
+            reused_bundle = None
+            result["bundleUnavailable"] = str(exc)
+        else:
+            _, members, packed = reused_bundle
+            result["bundle"] = {**packed, "manifest": members}
     result["delayMs"] = delays
     for index in range(args.blocks * len(delays)):
         block, offset = divmod(index, len(delays))
@@ -133,7 +165,7 @@ def main():
                 token = response_delay.set(delay / 1000)
                 try:
                     prep = (prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=previous)
-                            if arm == "archive" else direct(evidence, worker, bundled=arm == "bundle"))
+                            if arm == "archive" else direct(evidence, worker, arm))
                 finally:
                     response_delay.reset(token)
                 row["arms"][arm] = {"refresh": prep}
@@ -148,9 +180,11 @@ def main():
                                            + inputs.get("seconds", 0) + dist.get("seconds", 0))
                 entry["refreshBytes"] = fetch["bodyBytes"] + inputs.get("bodyBytes", 0) + dist.get("bytes", 0)
                 entry["refreshRequests"] = fetch["requests"] + inputs.get("requests", 0) + dist.get("requests", 0)
-                if arm == "bundle":
+                if "fallback" in prep:
+                    entry["refreshSeconds"] += prep["fallback"]["attemptSeconds"]
+                elif "bundle" in prep:
                     transfer = prep["bundle"]
-                    entry["refreshSeconds"] += transfer["seconds"]
+                    entry["refreshSeconds"] += transfer["seconds"] + prep["packSeconds"] + prep["admissionSeconds"]
                     entry["localRequests"] = entry["refreshRequests"]
                     entry["refreshBytes"] = transfer["bodyBytes"]
                     entry["refreshRequests"] = transfer["requests"]
@@ -165,6 +199,8 @@ def main():
                                 record, verify_graph=graph)
 
                 entry["delivery"] = stage(directory / f"deliver-{arm}", deliver)
+                if entry["delivery"]["passed"]:
+                    entry["runnableSeconds"] = entry["refreshSeconds"] + entry["delivery"]["realize"]["seconds"]
             finally:
                 remove_store(worker)
         row["passed"] = (len(inventories) == len(arms) and all(inv == inventories[arms[0]] for inv in inventories.values())
