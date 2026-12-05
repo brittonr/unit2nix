@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -89,12 +90,17 @@ def remove_store(root):
         shutil.rmtree(root)
 
 
+# Read on the caller thread; the per-request handler runs in server threads.
+response_delay = ContextVar("cache_response_delay", default=0.0)
+
+
 @contextmanager
 def serve(cache):
     """Use a fresh cache URL on every job (including Nix's persistent narinfo cache)."""
     requests = []
     lock = threading.Lock()
     prefix = "/" + uuid4().hex
+    delay = response_delay.get()
 
     class Handler(SimpleHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -125,6 +131,8 @@ def serve(cache):
             self.status = None
             self.body_bytes = 0
             try:
+                if delay:
+                    time.sleep(delay)
                 method()
             except (BrokenPipeError, ConnectionResetError):
                 self.close_connection = True

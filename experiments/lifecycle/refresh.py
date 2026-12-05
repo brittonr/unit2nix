@@ -4,13 +4,15 @@ import argparse
 from pathlib import Path
 import subprocess
 import tempfile
+from zipfile import BadZipFile
 from uuid import uuid4
 
 from cache import (
     COLD, TrialError, checked, clone_seed, fetch_graph, http_metrics, inventory,
-    prefetch, publish, read_json, realize_job, remove_store, require, save, serve,
+    prefetch, publish, read_json, realize_job, remove_store, require, response_delay, save, serve,
     stage, uri, verify_derivations, verify_producer, verify_publication,
 )
+from cache_bundle import fetch_bundle, pack_bundle
 
 
 def main():
@@ -20,9 +22,14 @@ def main():
     parser.add_argument("--prepared", required=True, type=Path, help="prepared changed revision")
     parser.add_argument("--publication", required=True, type=Path, help="signed cache run for changed revision")
     parser.add_argument("--blocks", type=int, default=5)
+    parser.add_argument("--bundle", action="store_true", help="also test a prepacked cache delta for this seed")
+    parser.add_argument("--delay-ms", type=int, action="append", help="per-origin-response delay; repeat for paired profiles")
     args = parser.parse_args()
     if args.blocks < 1:
         parser.error("--blocks must be positive")
+    delays = args.delay_ms or [0]
+    if min(delays) < 0 or len(set(delays)) != len(delays):
+        parser.error("delay values must be unique and nonnegative")
     work = args.work.resolve()
     old = read_json(args.previous / "result.json")
     old_cfg = read_json(args.previous / "prepared.json")
@@ -60,10 +67,12 @@ def main():
             result["inputPublication"] = publish(work, "cache-inputs", base, key, missing)
         (work / "inputs.pub").write_text(input_pubkey + "\n")
 
-    def import_inputs(evidence, worker):
+    input_cache = work / "cache-inputs"
+
+    def import_inputs(evidence, worker, endpoint):
         if not missing:
             return {"seconds": 0, "bodyBytes": 0, "requests": 0}
-        with serve(work / "cache-inputs") as (url, requests):
+        with serve(endpoint) as (url, requests):
             _, seconds = checked(evidence, "import-inputs", [
                 "nix", "copy", *COLD, "--from", url, "--to", uri(worker),
                 "--option", "require-sigs", "true", "--option", "trusted-public-keys", input_pubkey,
@@ -73,26 +82,60 @@ def main():
         require(initial <= set(inventory(worker)), "signed input copy did not populate revised inputs")
         return {"seconds": seconds, **http_metrics(requests)}
 
-    def direct(evidence, worker):
+    def direct(evidence, worker, bundled=False):
         def action(record):
             record["baseCloneSeconds"] = clone_seed(previous, worker)
-            record["inputs"] = import_inputs(evidence, worker)
-            fetch_graph(evidence, worker, cfg, dynamic, pubkey, before | initial, record)
+            inputs, publication = input_cache, dynamic
+            if bundled:
+                try:
+                    record["bundle"] = fetch_bundle(depot, evidence, members, packed["bytes"])
+                except BadZipFile as exc:
+                    raise TrialError(f"invalid cache bundle: {exc}") from exc
+                inputs = evidence / "inputs"
+                publication = {**dynamic, "full": {**dynamic["full"], "path": str(evidence / "graph")}}
+            token = response_delay.set(0) if bundled else None
+            try:
+                record["inputs"] = import_inputs(evidence, worker, inputs)
+                fetch_graph(evidence, worker, cfg, publication, pubkey, before | initial, record)
+            finally:
+                if token is not None:
+                    response_delay.reset(token)
         return stage(evidence, action)
 
-    arms = ("archive", "signed-import")
-    for block in range(1, args.blocks + 1):
-        directory = work / f"block-{block:02d}"
+    arms = ("archive", "signed-import", "bundle") if args.bundle else ("archive", "signed-import")
+    if args.bundle:
+        discovery, worker = work / "discovery", work / "discovery-store"
+        try:
+            discovered = direct(discovery, worker)
+            require(discovered["passed"], f"bundle discovery failed: {discovered.get('error')}")
+            depot = work / "bundle-depot"
+            sources = [("graph", Path(dynamic["full"]["path"]), discovery / "requests.json")]
+            if missing:
+                sources.append(("inputs", input_cache, discovery / "input-requests.json"))
+            members, packed = pack_bundle(depot, sources)
+            result["bundle"] = {**packed, "inventoryBound": True, "manifest": members}
+        finally:
+            remove_store(worker)
+    result["delayMs"] = delays
+    for index in range(args.blocks * len(delays)):
+        block, offset = divmod(index, len(delays))
+        delay = delays[offset if block % 2 == 0 else len(delays) - offset - 1]
+        directory = work / f"block-{block + 1:02d}-delay-{delay}"
         directory.mkdir()
-        order = arms if block % 2 else arms[::-1]
-        row = {"block": block, "order": order, "arms": {}}
+        rotation = (block + offset) % len(arms)
+        order = arms[rotation:] + arms[:rotation]
+        row = {"block": block + 1, "delayMs": delay, "order": order, "arms": {}}
         inventories = {}
         for arm in order:
             worker = directory / (arm + "-store")
             evidence = directory / arm
             try:
-                prep = (prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=previous)
-                        if arm == "archive" else direct(evidence, worker))
+                token = response_delay.set(delay / 1000)
+                try:
+                    prep = (prefetch(evidence, worker, base, cfg, dynamic, pubkey, initial, previous=previous)
+                            if arm == "archive" else direct(evidence, worker, bundled=arm == "bundle"))
+                finally:
+                    response_delay.reset(token)
                 row["arms"][arm] = {"refresh": prep}
                 if not prep["passed"]:
                     continue
@@ -105,6 +148,12 @@ def main():
                                            + inputs.get("seconds", 0) + dist.get("seconds", 0))
                 entry["refreshBytes"] = fetch["bodyBytes"] + inputs.get("bodyBytes", 0) + dist.get("bytes", 0)
                 entry["refreshRequests"] = fetch["requests"] + inputs.get("requests", 0) + dist.get("requests", 0)
+                if arm == "bundle":
+                    transfer = prep["bundle"]
+                    entry["refreshSeconds"] += transfer["seconds"]
+                    entry["localRequests"] = entry["refreshRequests"]
+                    entry["refreshBytes"] = transfer["bodyBytes"]
+                    entry["refreshRequests"] = transfer["requests"]
 
                 def deliver(record):
                     verify_derivations(worker, old_graph)
@@ -118,7 +167,7 @@ def main():
                 entry["delivery"] = stage(directory / f"deliver-{arm}", deliver)
             finally:
                 remove_store(worker)
-        row["passed"] = (len(inventories) == len(arms) and inventories[arms[0]] == inventories[arms[1]]
+        row["passed"] = (len(inventories) == len(arms) and all(inv == inventories[arms[0]] for inv in inventories.values())
                          and all(row["arms"][a].get("delivery", {}).get("passed") for a in arms))
         result["blocks"].append(row)
         save(work / "result.json", result)

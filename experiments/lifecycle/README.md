@@ -211,3 +211,28 @@ unchanged derivations. Direct import cut the median refresh payload from
 12 to 20. The median paired saving was 0.23 s (mean 0.25 s, SE 0.33 s).
 This establishes a byte reduction, not a reliable latency win on loopback
 or a WAN result.
+
+### Bundle signed cache objects into one transfer
+
+Add `--bundle --delay-ms 0 --delay-ms 25 --delay-ms 100` to the
+refresh command to compare three transports within each block. The bundle
+is prepacked from a successful discovery import against the exact old worker
+inventory. It preserves the original NARs, narinfo and signed build trace;
+it contains no store database or compiled outputs. After downloading it,
+Nix imports through worker-local HTTP with the same trusted keys and
+signature checks. A missing object is a failed trial, not an origin fallback.
+Discovery and bundle publication are outside the refresh timer; the download,
+unpack and local import are included.
+
+Each delay profile injects a fixed pause before each origin HTTP response;
+requests can overlap. It is not an RTT or bandwidth model. The archive arm
+also uses the delay for the assembler's graph requests. Runtime delivery is
+verified separately without injected delay.
+
+In Lattice run `0` (`unit2nix-refresh-bundle`), all 27 arms passed exact
+inventory and runtime checks (three blocks at each delay). The bundle used
+one origin request and 305,798 bytes versus 20 requests and 302,984 bytes
+for direct import. Its median paired saving over direct import was 0.00 s,
+0.46 s, and 1.44 s at the 0, 25, and 100 ms response delays, respectively.
+The bundle is an opt-in experiment for a known seed inventory, not a general
+replacement for direct substitution.
