@@ -1,0 +1,46 @@
+diff --git a/lib/vendor.nix b/lib/vendor.nix
+--- a/lib/vendor.nix
++++ b/lib/vendor.nix
+@@ -68,5 +68,6 @@ let
+   cratesIoSources = map (pkg: rec {
+     name = "${pkg.name}-${pkg.version}";
++    packageName = pkg.name;
+     inherit (pkg) checksum;
+     src = pkgs.fetchurl {
+       name = "${pkg.name}-${pkg.version}.tar.gz";
+@@ -195,15 +195,29 @@ let
+-  vendoredSources = pkgs.runCommand "cargo-vendor" { } ''
++  # Bucket by package name, not version or position in the lockfile. A
++  # version update rebuilds one bucket and never reshuffles other archives.
++  byShard = lib.groupBy (pkg:
++    builtins.substring 0 1 (builtins.hashString "sha256" pkg.packageName)
++  ) cratesIoSources;
++  shards = lib.mapAttrsToList (shard: packagesForShard:
++    pkgs.runCommand "cargo-vendor-shard-${shard}" { } ''
++      mkdir -p "$out"
++      ${lib.concatMapStringsSep "\n" ({ name, src, checksum, ... }: ''
++        dest="$out/"${lib.escapeShellArg name}
++        mkdir "$dest"
++        tar -xzf ${lib.escapeShellArg "${src}"} --strip-components=1 -C "$dest"
++        printf '%s\n' ${lib.escapeShellArg (builtins.toJSON { package = checksum; files = { }; })} \
++          > "$dest/.cargo-checksum.json"
++      '') packagesForShard}
++    ''
++  ) byShard;
++  vendoredSources = pkgs.runCommand "cargo-vendor" { } ''
+     mkdir -p "$out"
+-    ${lib.concatMapStringsSep "\n" ({ name, src, checksum }: ''
+-      dest="$out/"${lib.escapeShellArg name}
+-      mkdir "$dest"
+-      tar -xzf ${lib.escapeShellArg "${src}"} --strip-components=1 -C "$dest"
+-      printf '%s\n' ${lib.escapeShellArg (builtins.toJSON { package = checksum; files = { }; })} \
+-        > "$dest/.cargo-checksum.json"
+-    '') cratesIoSources}
++    ${lib.concatMapStringsSep "\n" (shard: ''
++      for entry in ${shard}/*; do
++        ln -s "$entry" "$out/''${entry##*/}"
++      done
++    '') shards}
+   '';
+ 
+   # Generate cargo config.

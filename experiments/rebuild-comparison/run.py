@@ -14,6 +14,7 @@ HARNESS = Path(__file__).resolve().parent
 REPO = HARNESS.parents[1]
 ROUTES = ("unit", "crate", "cargo", "dynamic")
 CARGO2NIX = "github:cargo2nix/cargo2nix/a709c74619e1a2b68ed12bb398e12fbe29d69657"
+CRANE = "github:ipetkov/crane/8525580bc0316c39dbfa18bd09a1331e98c9e463"
 LOCAL = ["--option", "builders", "", "--option", "allow-import-from-derivation", "false"]
 OFFLINE = LOCAL + ["--option", "substituters", "", "--option", "secret-key-files", ""]
 EDIT = Path("sample-lib/src/lib.rs")
@@ -127,7 +128,9 @@ def main():
     parser.add_argument("--edit-runs", type=int, default=2)
     parser.add_argument("--jobs", type=int, default=8)
     parser.add_argument("--cores", type=int, default=2)
+    parser.add_argument("--with-crane", action="store_true", help="include the pinned Crane dependency-layer route")
     args = parser.parse_args()
+    routes = (*ROUTES, "crane") if args.with_crane else ROUTES
     work = args.work.resolve()
     if work.is_relative_to(REPO) or min(args.noop_runs, args.edit_runs, args.jobs, args.cores) < 1:
         parser.error("use an evidence directory outside the checkout and positive counts")
@@ -168,25 +171,35 @@ def main():
                        ("editedSamplePlans", edited_plans), ("ripgrepPlans", rg_plans),
                        ("ripgrepPlan", ripgrep_plan)):
         nix_args.extend(["--arg", name, "(/. + " + json.dumps(str(path)) + ")"])
+    crane = None
+    if args.with_crane:
+        crane = json.loads(output("nix", "flake", "prefetch", "--json", CRANE))["storePath"]
+        nix_args.extend(["--argstr", "craneSrc", crane])
     config = {"args": nix_args, "editedSrc": edited_src, "revision": revision, "snapshot": snapshot,
               "ripgrep": ripgrep, "nix": version, "cargo2nix": CARGO2NIX,
               "generator_seconds": {"sample": sample_gen, "ripgrep": rg_gen}}
+    config["routes"] = routes
+    if crane:
+        config["crane"] = CRANE
     (work / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
-    for route in ROUTES:
+    for route in routes:
         logged(["nix", "build", *nix_args, *common, *LOCAL, route], work / f"preflight-{route}.log")
     child = logged(["nix", "build", *nix_args, *common, *LOCAL, "producer"], work / "preflight-producer.log")
     graph = json.loads(output("nix", "derivation", "show", "--recursive", *nix_args,
-                              "unit", "crate", "cargo", "producer"))["derivations"]
+                              *(r for r in routes if r != "dynamic"), "producer"))["derivations"]
     graph.update(json.loads(output("nix", "derivation", "show", "--recursive", child))["derivations"])
     pins = {snapshot, harness, ripgrep}
+    if crane:
+        pins.add(crane)
     for flake in ("path:" + snapshot, CARGO2NIX):
         pins.update(flake_paths(json.loads(output("nix", "flake", "archive", "--json", flake))))
     paths = seed_paths(graph, pins)
     (work / "seed.paths").write_text("\n".join(paths) + "\n")
     seed = work / "base"
-    logged(["nix", "copy", "--to", store(seed), *paths], work / "seed.log")
-    for route in ROUTES:
+    # Crane vendoring also produces local unsigned inputs. Do not relax trust for timed builds.
+    logged(["nix", "copy", "--from", "daemon", "--to", store(seed), "--no-check-sigs", *paths], work / "seed.log")
+    for route in routes:
         root = work / f"warm-{route}"
         shutil.copytree(seed / "nix/var", root / "nix/var", symlinks=True)
         shutil.copytree(seed / "nix/store", root / "nix/store", symlinks=True, copy_function=os.link)

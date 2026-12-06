@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure no-op and one-line rebuilds from four prepared private Nix stores."""
+"""Measure no-op and one-line rebuilds from prepared private Nix stores."""
 
 import argparse
 from collections import deque
@@ -202,6 +202,10 @@ def run_trial(work, trial, result, config, args, warm_paths, warm_outputs):
         errors.append("no-op started builds")
     if any(RIPGREP_NAME.search(e["name"]) for e in starts):
         errors.append("ripgrep was rebuilt")
+    if route == "crane" and mode == "edit":
+        sample_builds = [e["name"] for e in starts if e["name"].startswith("rebuild-crane-sample-")]
+        if sample_builds != ["rebuild-crane-sample-0"]:
+            errors.append(f"Crane source edit must rebuild only the final sample package: {sample_builds}")
     if result["status"]:
         errors.append(f"nix build exited {result['status']}; see events.jsonl")
         return
@@ -236,7 +240,7 @@ def summary(report):
             lines.append(f"  {title}: {', '.join(names) or 'none'}")
         lines.extend(f"  Error: {error}" for error in result["errors"])
     lines += ["", "Successful trial medians (seconds):"]
-    for route in ROUTES:
+    for route in report["config"].get("routes", ROUTES):
         modes = []
         for mode in ("noop", "edit"):
             values = [r["totalSeconds"] for r in report["trials"]
@@ -262,12 +266,15 @@ def main():
     work = args.work.resolve()
     try:
         config = json.loads((work / "config.json").read_text(encoding="utf-8"))
+        routes = tuple(config.get("routes", ROUTES))
+        if not routes or len(set(routes)) != len(routes) or not set(routes) <= {*ROUTES, "crane"}:
+            raise ValueError("config.json lists invalid routes")
         store_path(config["editedSrc"])
         if not isinstance(config["args"], list) or not all(isinstance(arg, str) for arg in config["args"]):
             raise ValueError("config.json args must be an array of strings")
         warm_paths = {route: store_path((work / f"warm-{route}.out").read_text(encoding="utf-8"))
-                      for route in ROUTES}
-        for route in ROUTES:
+                      for route in routes}
+        for route in routes:
             for name in ("store", "var"):
                 directory = work / f"warm-{route}" / "nix" / name
                 if not directory.is_dir() or directory.resolve() != directory:
@@ -283,9 +290,9 @@ def main():
     round_index = 0
     for mode, count in (("noop", args.noop_runs), ("edit", args.edit_runs)):
         for replicate in range(1, count + 1):
-            offset = round_index % len(ROUTES)
+            offset = round_index % len(routes)
             round_index += 1
-            for route in ROUTES[offset:] + ROUTES[:offset]:
+            for route in routes[offset:] + routes[:offset]:
                 identifier = f"{mode}-{replicate:02d}-{route}"
                 trial = evidence / identifier
                 trial.mkdir()

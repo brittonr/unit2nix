@@ -6,6 +6,7 @@
 , ripgrepPlans
 , ripgrepPlan
 , editedSrc
+, craneSrc ? null
 , edited ? false
 }:
 let
@@ -68,6 +69,22 @@ let
       };
     in (crates.workspace.${app.member} { }).bin;
 
+  craneLib = import (builtins.storePath craneSrc) { inherit pkgs; };
+  buildCrane = app:
+    let
+      common = {
+        # Ripgrep embeds non-Cargo assets; only the edited sample needs filtering.
+        src = if app.name == "sample" then craneLib.cleanCargoSource app.src else app.src;
+        pname = "rebuild-crane-${app.name}";
+        version = "0";
+        strictDeps = true;
+        doCheck = false;
+        cargoExtraArgs = "--locked --package ${app.member} --bin ${app.bin}";
+      };
+    in craneLib.buildPackage (common // {
+      cargoArtifacts = craneLib.buildDepsOnly common;
+    });
+
   aggregate = route: build: pkgs.runCommand "batch-compare-${route}" { } ''
     mkdir -p "$out/bin"
     cp -- ${lib.concatMapStringsSep " " (app: "${build app}/bin/${app.bin}") apps} "$out/bin/"
@@ -126,4 +143,6 @@ assert builtins.currentSystem == system;
     pkgs.runCommand "fanout-shared-2-result" { } ''
       ln -s ${builtins.outputOf producer.outPath "out"} "$out"
     '';
+} // lib.optionalAttrs (craneSrc != null) {
+  crane = aggregate "crane" buildCrane;
 }
