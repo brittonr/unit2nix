@@ -8,6 +8,36 @@ Cold timing starts with importing the pinned local checkout into a private Nix s
 
 Warm trials clone each route's own successful cold baseline independently. A source-only help edit reuses the crate2nix/cargo2nix plans and Crane dependency layer, while unit2nix's source-keyed IFD plan is rebuilt. A locked `semver` update from 1.0.25 to 1.0.26 regenerates the affected plans and invalidates Crane's dependency layer. Output paths, executable SHA-256 and runtime closure NAR hashes must match preflight within each route and revision; across routes, version, help and plain stdin behavior must agree. `results.json` records paired timings, while logs retain per-trial activity, graph, seed and lock-diff evidence.
 
+## Four-way Lattice run 0
+
+All 48 trials passed across three rotated blocks on a shared host. Route medians (seconds):
+
+| Measure | unit2nix | Crane | crate2nix | cargo2nix |
+|---|---:|---:|---:|---:|
+| Cold, generation charged | 122.18 | 110.25 | 114.86 | 148.26 |
+| Cold, first crate marker | 12.91 | 14.45 | 3.85 | 5.77 |
+| Cold, existing plan | 88.56 | 88.22 | 98.62 | 138.63 |
+| Cold, existing plan, first crate marker | 2.00 | 11.60 | 2.35 | 3.18 |
+| Warm source edit | 20.07 | 19.61 | 22.06 | 59.76 |
+| Warm locked dependency update | 21.47 | 74.58 | 22.10 | 55.43 |
+
+With generation charged, Crane beat unit2nix by 9.32 s in the median pair;
+unit2nix beat crate2nix by 13.12 s despite crate2nix's lower route median.
+With existing plans the median paired differences against Crane and crate2nix
+were under 0.33 s. Crane had no distinct replay configuration, so its two
+cold cohorts also show the scale of host variability; do not attribute the
+entire fresh-versus-replay difference to generation.
+
+All four routes rebuilt only bat for the source edit. For the locked update,
+all three per-crate routes rebuilt only semver and bat. unit2nix and crate2nix
+were within 0.08 s in the median pair; unit2nix saved 53.11 s versus Crane,
+which rebuilt its dependency layer and logged 168 distinct crate/version
+pairs. cargo2nix's release profile differs, so its timings are not a controlled
+estimate of build-system overhead.
+
+Evidence: `/var/tmp/unit2nix-lattice-four.wKVFv5/` (`workflow.ncl`,
+`receipt.json`, `matrix/results.json`, and raw per-trial logs).
+
 ## Earlier two-route Lattice run 2
 
 All 18 trials passed. Seconds are medians of three observations per route;
