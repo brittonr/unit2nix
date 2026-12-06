@@ -57,7 +57,8 @@ def boundary(graph, roots, locked, staged):
         for dep, need in graph[key]["inputs"]["drvs"].items():
             label = name(dep)
             if (dep in app_drvs or compiled(dep) or label in VENDOR_AGGREGATES
-                    or label in locked_names or label.removeprefix("cargo-package-") in locked_names):
+                    or label.startswith("cargo-vendor-shard-") or label in locked_names
+                    or label.removeprefix("cargo-package-") in locked_names):
                 pending.append(dep)
             else:
                 frontier[dep].update(need["outputs"])
