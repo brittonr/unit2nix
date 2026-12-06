@@ -1,0 +1,56 @@
+diff --git a/lib/vendor.nix b/lib/vendor.nix
+--- a/lib/vendor.nix
++++ b/lib/vendor.nix
+@@ -63,25 +63,19 @@ let
+ 
+   # --- crates.io fetching ---
+ 
+-  # Unpack a .crate tarball and add .cargo-checksum.json
+-  unpackCrate = { name, version, checksum, ... }:
+-    let
+-      src = pkgs.fetchurl {
+-        name = "${name}-${version}.tar.gz";
+-        url = "https://static.crates.io/crates/${name}/${name}-${version}.crate";
+-        sha256 = checksum;
+-      };
+-    in
+-    pkgs.runCommand "${name}-${version}" { } ''
+-      mkdir -p $out
+-      tar -xzf ${src} --strip-components=1 -C $out
+-      echo '{"package":"${checksum}","files":{}}' > $out/.cargo-checksum.json
+-    '';
+-
+-  cratesIoSources = map (pkg: {
+-    name = "${pkg.name}-${pkg.version}";
+-    path = unpackCrate pkg;
++  # Keep the exact fixed-output inputs; batch their extraction rather than
++  # scheduling one Nix builder and registering one output per crate.
++  cratesIoSources = map (pkg: rec {
++    name = "${pkg.name}-${pkg.version}";
++    inherit (pkg) checksum;
++    src = pkgs.fetchurl {
++      name = "${pkg.name}-${pkg.version}.tar.gz";
++      url = "https://static.crates.io/crates/${pkg.name}/${pkg.name}-${pkg.version}.crate";
++      sha256 = checksum;
++    };
+   }) (packagesByType."crates-io" or [ ]);
+ 
+   # --- git source handling ---
+@@ -199,7 +193,17 @@ let
+ 
+   # --- vendor directory + config ---
+ 
+-  vendoredSources = pkgs.linkFarm "cargo-vendor" cratesIoSources;
++  vendoredSources = pkgs.runCommand "cargo-vendor" { } ''
++    mkdir -p "$out"
++    ${lib.concatMapStringsSep "\n" ({ name, src, checksum }: ''
++      dest="$out/"${lib.escapeShellArg name}
++      mkdir "$dest"
++      tar -xzf ${lib.escapeShellArg "${src}"} --strip-components=1 -C "$dest"
++      printf '%s\n' ${lib.escapeShellArg (builtins.toJSON { package = checksum; files = { }; })} \
++        > "$dest/.cargo-checksum.json"
++    '') cratesIoSources}
++  '';
+ 
+   # Generate cargo config.
+   # crates-io deps are redirected to the vendor directory.

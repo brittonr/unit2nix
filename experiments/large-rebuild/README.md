@@ -8,6 +8,21 @@ Cold timing starts with importing the pinned local checkout into a private Nix s
 
 Warm trials clone each route's own successful cold baseline independently. A source-only help edit reuses the crate2nix/cargo2nix plans and Crane dependency layer, while unit2nix's source-keyed IFD plan is rebuilt. A locked `semver` update from 1.0.25 to 1.0.26 regenerates the affected plans and invalidates Crane's dependency layer. Output paths, executable SHA-256 and runtime closure NAR hashes must match preflight within each route and revision; across routes, version, help and plain stdin behavior must agree. `results.json` records paired timings, while logs retain per-trial activity, graph, seed and lock-diff evidence.
 
+## Cold vendor A/B
+
+Run `python3 -B experiments/large-rebuild/cold_vendor.py /path/to/new-evidence-dir --prepared-sources /path/to/sources.json --blocks 5` inside a Lattice shell node. The candidate patch only changes the frozen experiment snapshot: a single vendor derivation extracts the same checksum-pinned archives instead of scheduling one unpack derivation per crate. It reduces derivation fan-out, not the amount of crate contents made available to Cargo.
+
+Lattice `bat-cold-vendor-ab` run 0 passed all ten private-store trials with byte-identical plans, the same crate derivations, runnable output path, executable SHA-256, runtime closure NARs, and Bat behavior. Five-pair results:
+
+| Measure | Control median | Batched median | Median paired saving |
+|---|---:|---:|---:|
+| Build starts before planner | 248 | 2 | 246 |
+| Elapsed to planner start | 21.02 s | 7.28 s | 7.57 s |
+| Elapsed to first crate build | 22.80 s | 8.89 s | 7.57 s |
+| Elapsed to runnable Bat | 129.25 s | 135.07 s | 6.85 s |
+
+The candidate reached the first crate sooner in all five pairs, but finished sooner in just three; end-to-end paired savings ranged from −23.98 s to +86.80 s. This is evidence for lower startup latency, not for an end-to-end lead on a shared host or against a competitor. Evidence: `/var/tmp/unit2nix-lattice-vendor.Qd8bP4/` (`workflow.ncl`, `receipt.json`, and `matrix/results.json`).
+
 ## Four-way Lattice run 0
 
 All 48 trials passed across three rotated blocks on a shared host. Route medians (seconds):
