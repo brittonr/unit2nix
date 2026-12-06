@@ -8,6 +8,24 @@ Cold timing starts with importing the pinned local checkout into a private Nix s
 
 Warm trials clone each route's own successful cold baseline independently. A source-only help edit reuses the crate2nix/cargo2nix plans and Crane dependency layer, while unit2nix's source-keyed IFD plan is rebuilt. A locked `semver` update from 1.0.25 to 1.0.26 regenerates the affected plans and invalidates Crane's dependency layer. Output paths, executable SHA-256 and runtime closure NAR hashes must match preflight within each route and revision; across routes, version, help and plain stdin behavior must agree. `results.json` records paired timings, while logs retain per-trial activity, graph, seed and lock-diff evidence.
 
+## Compile job limit: 8 versus 16
+
+Run `python3 -B experiments/large-rebuild/compile_budget.py /path/to/shard-matrix /path/to/new-evidence-dir --blocks 4` in a Lattice shell node. Both arms use the shard matrix's frozen per-crate IFD route and seed boundary, the same 16-CPU affinity mask (one hardware thread per physical core on the measured host), and `--cores 2`; only `--max-jobs` changes. The host is shared, not reserved.
+
+Lattice `bat-compile-budget` run 0 passed all eight trials. Plans, output identities, and build scopes matched the prior reference. Medians across four alternating pairs:
+
+| Measure | 8 jobs | 16 jobs | Median paired saving at 16 |
+|---|---:|---:|---:|
+| Cold to first crate build | 24.18 s | 25.90 s | −1.73 s |
+| First crate build to runnable | 163.67 s | 106.23 s | 57.44 s |
+| Cold to runnable | 199.35 s | 130.86 s | 68.49 s |
+
+Sixteen jobs finished first in three of four pairs, with savings ranging from −85.11 s to +129.79 s. One-minute host load at block start ranged from 32.55 to 90.37. This is a candidate setting for a reserved-host retest, not a product improvement or a fair competitor ranking. Both tools' concurrency should be tuned under the same CPU budget before a head-to-head comparison.
+
+The preceding shard traces put the same 20-crate chain on the longest observed-duration dependency path in all nine cold trials: `proc-macro2`/`syn` through ICU and URL, then `git2` and `bat`. Summed Nix build spans on this chain were 83.5–173.3 s, including builder overhead and contention. Faster completion requires shortening or overlapping work on that chain, not just advancing the first crate.
+
+Evidence: `/var/tmp/unit2nix-lattice-compile.nv0pJP/` (`workflow.ncl`, `receipt.json`, and `matrix/results.json`).
+
 ## Vendor sharding: cold and warm
 
 Run `python3 -B experiments/large-rebuild/cold_vendor.py /path/to/new-evidence-dir --prepared-sources /path/to/sources.json --blocks 3` in a Lattice shell node. The third arm distributes the same checksum-pinned archives across 16 buckets keyed by package name, not version or lockfile order. Warm edits clone their own route's successful cold store separately.
